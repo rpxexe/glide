@@ -2,6 +2,7 @@
 name = "glide"
 version = "0.3.0"
 edition = "2021"
+license = "MIT"
 
 # windows 0.58, snow 0.9 and getrandom 0.2 are deliberate: newer releases link through raw-dylib,
 # which needs dlltool + as, and the rustup windows-gnu toolchain ships no `as`.

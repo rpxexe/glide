@@ -129,3 +129,7 @@ not planned.
 
 Glide is an independent project, not connected with ShareMouse or Bartels Media GmbH. It contains none
 of their code.
+
+## License
+
+[MIT](LICENSE)
