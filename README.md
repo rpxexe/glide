@@ -50,7 +50,8 @@ Glide uses port 24810, TCP and UDP.
 - Copy on one PC and paste on another. Files are transferred when you paste, so the PC they come from
   must still be connected then.
 - **Ctrl+Alt+Backspace** moves the mouse to the other PC and back.
-- The icon next to the clock is blue when connected, grey when alone, and amber when paused.
+- Windows may hide the icon next to the clock behind the **^** arrow. Drag it from there to the taskbar.
+- That icon is blue when connected, grey when alone, and amber when paused.
 
 Settings are saved as you change them. They are also in `%APPDATA%\Glide\settings.txt`, with
 explanations, and apply as soon as that file is saved.
@@ -67,6 +68,9 @@ controlling PC keeps its copy in `%APPDATA%\Glide\protected.txt`. **Stop allowin
 and key. While it is on, the Windows policy `SoftwareSASGeneration` lets services send Ctrl+Alt+Del;
 it is put back afterwards. The service uses TCP port 24811, and 24812 while a code shows.
 
+Allow this on a PC as well if you use Task Manager or other administrator windows on it. While one has
+the focus, Windows hides the mouse from normal programs, and only this service lets it leave the PC.
+
 ## Updates
 
 An installed copy asks paired PCs, and a web folder if you enter one, for a newer version. It accepts
@@ -79,6 +83,7 @@ installing. So a new release has to be installed on one PC only.
 - One PC per screen side.
 - Do not run Glide as administrator: Explorer cannot drag onto an elevated program.
 - With a full-screen program in front, the mouse stays on that PC. Use the shortcut or turn that off.
+- While an administrator window has the focus, the mouse leaves at the screen edge but not with the shortcut.
 - From a sign-in or administrator screen, the mouse can return but not move on to a third PC.
 - When a PC is locked, the mouse returns once; push it across again to unlock.
 - Backlight dimming and input switching need a monitor with DDC/CI.
@@ -121,6 +126,7 @@ holds the public half.
 | `src/wheel.rs` | Even scrolling |
 | `src/guard.rs`, `src/service.rs` | Sign-in and administrator screens |
 | `src/install.rs`, `src/update.rs`, `src/signing.rs` | Installer and signed updates |
+| `src/icon.rs`, `build.rs` | The icon, and putting it into the program file |
 | `src/together.rs` | Lock, screensaver, shutdown, dimming, monitor input |
 | `src/settings.rs`, `src/gui.rs`, `src/log.rs` | Settings file, tray and windows (`src/gui/`), log |
 

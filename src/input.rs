@@ -4,11 +4,12 @@
 //! Acts always run on the window thread, in order, and never while `CORE` is locked: our own
 //! hooks see injected events too.
 
-use crate::core::{Act, Area, Core, Host, KeyEvent, Mouse, Point};
+use crate::core::{Act, Area, Core, Host, KeyEvent, Mouse, Point, Reach};
 use crate::dnd::{self, Catcher};
 use crate::net::{Edge, Msg, Payload, Power};
 use crate::settings::{self, Settings};
 use crate::{guard, link, log, together, wheel};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{IDropTarget, OleInitialize, RegisterDragDrop};
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -30,6 +32,7 @@ const APP_LIFT: u32 = WM_APP + 1;
 const APP_QUIT: u32 = WM_APP + 2;
 const CATCH_TIMER: usize = 1;
 const SLOW_TIMER: usize = 2;
+const FRONT_TIMER: usize = 3;
 
 static CORE: Mutex<Core> = Mutex::new(Core::new());
 static ACTS: Mutex<VecDeque<Act>> = Mutex::new(VecDeque::new());
@@ -73,6 +76,12 @@ impl Host for Win {
     }
     fn locks(&self) -> u8 {
         lock_keys()
+    }
+    fn key_down(&self, vk: u8) -> bool {
+        is_down(VIRTUAL_KEY(vk as u16))
+    }
+    fn button_down(&self) -> bool {
+        button_down()
     }
     fn blocked(&self, settings: &Settings) -> bool {
         foreground_blocks(settings)
@@ -120,9 +129,10 @@ fn run_acts(window: HWND) {
                 place_overlay(window, Area { left: x - 20, top: y - 20, right: x + 20, bottom: y + 20 });
                 warp((x, y));
             },
-            Act::Hide => unsafe {
-                let _ = ShowWindow(window, SW_HIDE);
-            },
+            // The focus goes back a little later: until then we still see, and can correct, movements
+            // that were under way.
+            Act::Hide if TAKEN.get().is_some() => RETURNING.set(Some(Instant::now())),
+            Act::Hide => give_focus_back(window),
             Act::Catch(edge) => {
                 place_overlay(window, edge.strip(desktop()));
                 unsafe { SetTimer(window, CATCH_TIMER, 300, None) };
@@ -231,7 +241,114 @@ pub fn quit() {
     post(APP_QUIT);
 }
 
+// ---- administrator windows on this PC ----
+//
+// While one has the focus, Windows calls no hooks of normal programs, so the mouse could not leave.
+// Once the cursor wants to, the agent of `guard` moves the focus to our window for that time.
+
+thread_local! {
+    /// The administrator window we took the focus from, and when.
+    static TAKEN: Cell<Option<(HWND, Instant)>> = const { Cell::new(None) };
+    /// The cursor came home, so the focus goes back soon.
+    static RETURNING: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The cursor did not go on; wait until it has left the edge.
+    static DECLINED: Cell<bool> = const { Cell::new(false) };
+    /// An administrator window had the focus, so keys may have gone up unseen.
+    static HIDDEN: Cell<bool> = const { Cell::new(false) };
+    static WARNED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn give_focus_back(window: HWND) {
+    RETURNING.set(None);
+    unsafe {
+        if let Some((from, _)) = TAKEN.take() {
+            if GetForegroundWindow() == window {
+                let _ = SetForegroundWindow(from);
+            }
+        }
+        let _ = ShowWindow(window, SW_HIDE);
+    }
+}
+
+unsafe extern "system" fn front_changed(_: HWINEVENTHOOK, event: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    let window = window();
+    if guard::above(GetForegroundWindow(), window) {
+        HIDDEN.set(true);
+        SetTimer(window, FRONT_TIMER, 30, None);
+    // Coming back from the desktop of a UAC prompt counts as well.
+    } else if HIDDEN.take() || event == EVENT_SYSTEM_DESKTOPSWITCH {
+        with(|core, h| core.regained(h));
+    }
+}
+
+/// Runs while an administrator window has the focus, or has lent it to us.
+fn watch_front(window: HWND) {
+    let front = unsafe { GetForegroundWindow() };
+    let above = guard::above(front, window);
+    let reach = with(|core, h| core.reach(h));
+    if reach == Reach::Away {
+        RETURNING.set(None);
+    }
+    if let Some(since) = RETURNING.get() {
+        if since.elapsed() >= Duration::from_millis(200) {
+            give_focus_back(window);
+        }
+        return;
+    }
+    if let Some((_, since)) = TAKEN.get() {
+        let patience = Duration::from_millis(300 + settings::get().edge_delay.0 as u64);
+        match reach {
+            _ if front != window && since.elapsed() < Duration::from_millis(300) => {}
+            Reach::Away if front == window => {}
+            Reach::Edge(_) if front == window && since.elapsed() < patience => {}
+            _ => {
+                if above && !WARNED.replace(true) {
+                    log!("an administrator window keeps the mouse here: the focus could not be moved");
+                }
+                DECLINED.set(reach != Reach::Nothing);
+                if reach == Reach::Away {
+                    TAKEN.set(None);
+                } else {
+                    give_focus_back(window);
+                }
+            }
+        }
+        return;
+    }
+    if !above {
+        DECLINED.set(false);
+        unsafe {
+            let _ = KillTimer(window, FRONT_TIMER);
+        }
+        return;
+    }
+    match reach {
+        Reach::Nothing => DECLINED.set(false),
+        Reach::Edge(_) if DECLINED.get() => {}
+        _ => {
+            if !guard::ask_focus(window) {
+                if !WARNED.replace(true) {
+                    log!("an administrator window keeps the mouse here: allow sign-in and administrator screens on this PC");
+                }
+                return;
+            }
+            if let Reach::Edge(edge) = reach {
+                place_overlay(window, edge.strip(desktop()));
+            }
+            TAKEN.set(Some((front, Instant::now())));
+        }
+    }
+}
+
 // ---- facts about this PC ----
+
+fn is_down(key: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(key.0 as i32) < 0 }
+}
+
+pub fn button_down() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2].into_iter().any(is_down)
+}
 
 pub fn clamp((x, y): Point) -> Point {
     match monitor_area(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) }) {
@@ -291,12 +408,14 @@ fn foreground_blocks(s: &Settings) -> bool {
         if s.skip_programs.is_empty() {
             return false;
         }
-        let program = program_of(front).unwrap_or_default();
-        s.skip_programs.iter().any(|p| p.eq_ignore_ascii_case(&program))
+        let path = program_of(front).unwrap_or_default();
+        let program = path.rsplit('\\').next().unwrap_or_default();
+        s.skip_programs.iter().any(|p| p.eq_ignore_ascii_case(program))
     }
 }
 
-unsafe fn program_of(window: HWND) -> Option<String> {
+/// Full path of the program that owns `window`.
+pub unsafe fn program_of(window: HWND) -> Option<String> {
     let mut id = 0;
     GetWindowThreadProcessId(window, Some(&mut id));
     let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).ok()?;
@@ -304,7 +423,7 @@ unsafe fn program_of(window: HWND) -> Option<String> {
     let result = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length);
     let _ = CloseHandle(process);
     result.ok()?;
-    String::from_utf16_lossy(&path[..length as usize]).rsplit('\\').next().map(String::from)
+    Some(String::from_utf16_lossy(&path[..length as usize]))
 }
 
 // ---- injection ----
@@ -364,7 +483,17 @@ pub fn release_for_drag() {
     send_button(0, false);
 }
 
+/// Three keys whose scan code, as the hook reports it, means nothing or another key when injected.
+fn injectable(vk: u8, scan: u16, extended: bool) -> (u16, bool) {
+    match VIRTUAL_KEY(vk as u16) {
+        VK_RSHIFT => (0x36, false),
+        VK_NUMLOCK | VK_PAUSE => (0, extended),
+        _ => (scan, extended),
+    }
+}
+
 pub fn send_key(vk: u8, scan: u16, extended: bool, down: bool) {
+    let (scan, extended) = injectable(vk, scan, extended);
     let mut flags = KEYBD_EVENT_FLAGS(0);
     if scan != 0 {
         flags |= KEYEVENTF_SCANCODE;
@@ -469,6 +598,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                 let _ = KillTimer(window, CATCH_TIMER);
             }
         }
+        WM_TIMER if wp.0 == FRONT_TIMER => watch_front(window),
         WM_TIMER => together::watch_screensaver(),
         WM_DISPLAYCHANGE => together::update(is_active()),
         WM_WTSSESSION_CHANGE if wp.0 as u32 == WTS_SESSION_LOCK => {
@@ -502,6 +632,11 @@ pub fn run() -> Result<()> {
         let module = GetModuleHandleW(None)?;
         SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0)?;
         SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), module, 0)?;
+        for event in [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_DESKTOPSWITCH] {
+            SetWinEventHook(event, event, None, Some(front_changed), 0, 0, WINEVENT_OUTOFCONTEXT);
+        }
+        // An administrator window may be in front already.
+        SetTimer(window, FRONT_TIMER, 30, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             DispatchMessageW(&msg);
@@ -518,6 +653,18 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn injected_scan_codes_mean_the_same_key() {
+        let key = |code: u32| unsafe { MapVirtualKeyW(code, MAPVK_VSC_TO_VK_EX) };
+        // What the hook reports for Right Shift is no key at all.
+        assert_eq!(key(0xE036), 0);
+        assert_eq!(injectable(0xA1, 0x36, true), (0x36, false));
+        assert_eq!(key(0x36), 0xA1);
+        assert_eq!(injectable(0xA3, 0x1D, true), (0x1D, true));
+        assert_eq!(key(0xE01D), 0xA3);
+        assert_eq!(injectable(0x13, 0x45, false).0, 0);
+    }
 
     #[test]
     fn injected_positions_hit_the_exact_pixel() {

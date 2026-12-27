@@ -1,5 +1,6 @@
 //! Tray icon, settings window and pairing window, in plain Win32 on one thread.
 
+use crate::icon::BLUE;
 use crate::{guard, input, install, link, log, service, update};
 use std::cell::{Cell, RefCell};
 use windows::core::{w, Error, Result, HSTRING, PCWSTR};
@@ -255,25 +256,11 @@ pub fn show_running(identity: &HSTRING) {
 
 // ---- tray icon ----
 
-const BLUE: u32 = 0xFF2F80ED;
 const GREY: u32 = 0xFF8A8F98;
 const AMBER: u32 = 0xFFE59A17;
 
-/// Two overlapping screens, the front one in `color`.
 fn icon(color: u32) -> Result<HICON> {
-    let inside = |x: i32, y: i32, l: i32, t: i32, r: i32, b: i32| (l..r).contains(&x) && (t..b).contains(&y);
-    let mut pixels = [0u32; 32 * 32];
-    for (i, pixel) in pixels.iter_mut().enumerate() {
-        let (x, y) = (i as i32 % 32, i as i32 / 32);
-        let stand = inside(x, y, 20, 25, 23, 28) || inside(x, y, 16, 28, 27, 30);
-        *pixel = if inside(x, y, 11, 10, 32, 25) || stand {
-            color
-        } else if inside(x, y, 0, 2, 21, 17) && !inside(x, y, 9, 8, 32, 32) {
-            0xFFB9C0CA
-        } else {
-            0
-        };
-    }
+    let pixels = crate::icon::pixels(32, color);
     let mut mask = [0u8; 32 * 4];
     for (i, _) in pixels.iter().enumerate().filter(|(_, p)| **p == 0) {
         mask[i / 8] |= 0x80 >> (i % 8);
@@ -507,18 +494,19 @@ pub fn protected_window() -> Result<()> {
         b.styled(b.title, "Sign-in and administrator screens", -1, (24, 18, 480, 34));
         b.label(
             "Windows keeps these screens away from normal programs. You can let another PC control them too. \
-             That PC can then do anything on this one, so allow only a PC you trust.\n\n\
+             That PC can then do anything on this one, so allow only a PC you trust. \
+             It also lets your mouse leave this PC while Task Manager or another administrator window is open.\n\n\
              1.  Click Show a code.\n\
              2.  On the other PC click Add a PC, then \u{201c}Type a code\u{201d}, and type it.",
-            (24, 60, 480, 130),
+            (24, 60, 480, 160),
         );
-        b.primary("Show a code", ID_ALLOW, (24, 200, 130, 36));
-        b.styled(b.code, "", ID_CODE, (176, 188, 330, 62));
-        b.hint("", (24, 254, 480, 22));
-        let stop = b.button("Stop allowing", BS_PUSHBUTTON, ID_FORBID, (24, 288, 130, 30));
+        b.primary("Show a code", ID_ALLOW, (24, 230, 130, 36));
+        b.styled(b.code, "", ID_CODE, (176, 218, 330, 62));
+        b.hint("", (24, 284, 480, 22));
+        let stop = b.button("Stop allowing", BS_PUSHBUTTON, ID_FORBID, (24, 318, 130, 30));
         let _ = EnableWindow(stop, service::exists());
-        b.button("Close", BS_PUSHBUTTON, IDCANCEL.0, (414, 288, 90, 30));
-        b.show(528, 336);
+        b.button("Close", BS_PUSHBUTTON, IDCANCEL.0, (414, 318, 90, 30));
+        b.show(528, 366);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if !IsDialogMessageW(window, &msg).as_bool() {

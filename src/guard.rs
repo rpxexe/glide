@@ -11,7 +11,7 @@
 
 use crate::core::{Area, Point, EDGES};
 use crate::net::{self, bad, Edge, Key, Msg, Role};
-use crate::{input, link, log, settings};
+use crate::{input, install, link, log, settings};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -20,6 +20,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::*;
 use windows::Win32::System::StationsAndDesktops::*;
@@ -527,6 +528,55 @@ unsafe fn protected(desktop: &str) -> bool {
     [GetForegroundWindow(), WindowFromPoint(POINT { x, y })].into_iter().any(|w| !w.is_invalid() && integrity(w).is_some_and(|i| i > normal))
 }
 
+/// Whether Windows hides input for `front` from the program that owns `own`.
+pub fn above(front: HWND, own: HWND) -> bool {
+    // A normal program may not even be allowed to ask about an administrator's.
+    !front.is_invalid() && unsafe { integrity(front).is_none_or(|i| integrity(own).is_some_and(|o| i > o)) }
+}
+
+// ---- lending the focus ----
+
+fn focus_message() -> u32 {
+    unsafe { RegisterWindowMessageW(w!("GlideTakeFocus")) }
+}
+
+/// Asks the agent on this PC to move the focus from an administrator window to `window`. False
+/// without an agent, which runs only where protected screens are allowed.
+pub fn ask_focus(window: HWND) -> bool {
+    unsafe {
+        let agent = FindWindowW(w!("GlideFocus"), None);
+        agent.is_ok_and(|a| PostMessageW(a, focus_message(), WPARAM(window.0 as usize), LPARAM(0)).is_ok())
+    }
+}
+
+unsafe extern "system" fn focus_proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg != focus_message() {
+        return DefWindowProcW(window, msg, wp, lp);
+    }
+    let to = HWND(wp.0 as *mut _);
+    // Any program can send this. The worst it can do is move the focus to Glide's own window.
+    let ours = input::program_of(to).is_some_and(|p| p.eq_ignore_ascii_case(&install::program().to_string_lossy()));
+    if ours && !input::button_down() && protected("Default") {
+        // Windows lets only the program with the latest input move the focus; this moves nothing.
+        input::send_mouse(Default::default(), 0, 0, 0);
+        let _ = SetForegroundWindow(to);
+    }
+    LRESULT(0)
+}
+
+fn lend_focus() -> windows::core::Result<()> {
+    unsafe {
+        let window = input::overlay_window(w!("GlideFocus"), focus_proc, WINDOW_EX_STYLE(0))?;
+        // Messages from normal programs do not reach SYSTEM otherwise.
+        ChangeWindowMessageFilterEx(window, focus_message(), MSGFLT_ALLOW, None)?;
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
+}
+
 /// Runs in the user's session as SYSTEM, started by the service, until the service goes away.
 pub fn agent() {
     let (tx, rx) = channel();
@@ -535,6 +585,8 @@ pub fn agent() {
             let _ = tx.send(event);
         }
     });
+    // A thread of its own: one with a window cannot follow the desktops.
+    thread::spawn(lend_focus);
     let mut agent = Agent::new(RealHands);
     let mut desktop = (HDESK::default(), String::new());
     let (mut told, mut checked) = (None, None::<Instant>);

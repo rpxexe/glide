@@ -21,9 +21,10 @@ Automated tests cannot move a real mouse between real PCs or install a service. 
 1. Touchpad scrolling on another PC, vertical and horizontal.
 2. Dragging files and text across, back, and to a third PC.
 3. Installing, updating an installed copy, and removing it.
-4. UAC prompt, administrator window, lock screen, login screen after a restart, and Ctrl+Alt+Del.
-5. Lock, screensaver and shutdown together, and matching Caps Lock.
-6. Dimming, backlight and monitor input, which depend on the monitor.
+4. Leaving a PC while Task Manager has the focus, and Ctrl+Shift+Enter on the other PC.
+5. UAC prompt, administrator window, lock screen, login screen after a restart, and Ctrl+Alt+Del.
+6. Lock, screensaver and shutdown together, and matching Caps Lock.
+7. Dimming, backlight and monitor input, which depend on the monitor.
 
 ## Not built
 

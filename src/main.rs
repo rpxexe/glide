@@ -7,6 +7,7 @@ mod dnd;
 mod files;
 mod guard;
 mod gui;
+mod icon;
 mod input;
 mod install;
 mod link;

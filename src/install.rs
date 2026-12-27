@@ -124,6 +124,11 @@ unsafe fn create_shortcut() -> Result<()> {
     link.cast::<IPersistFile>()?.Save(&HSTRING::from(shortcut().as_path()), true)
 }
 
+/// Explorer would otherwise keep showing the icon it remembers for this program.
+fn show_new_icon() {
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+}
+
 fn set_text(name: PCWSTR, text: &str) -> Result<()> {
     let text = HSTRING::from(text);
     let size = (text.len() as u32 + 1) * 2;
@@ -156,6 +161,7 @@ pub fn install() -> io::Result<()> {
     netsh(&["add", "rule", "name=Glide", "dir=in", "action=allow", &rule, "profile=private,domain"])?;
     unsafe { create_shortcut()? };
     register()?;
+    show_new_icon();
     service::restart()?;
     Ok(())
 }
@@ -171,6 +177,7 @@ pub fn apply_update(path: &Path) -> io::Result<()> {
     replace(&target, &data)?;
     std::fs::write(folder.join(update::SIGNATURE_FILE), signature)?;
     if installed() {
+        show_new_icon();
         service::restart()?;
     }
     Ok(())

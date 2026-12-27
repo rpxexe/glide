@@ -112,6 +112,9 @@ pub trait Host {
     fn cursor(&self) -> Point;
     fn now(&self) -> Instant;
     fn locks(&self) -> u8;
+    /// Whether this key, or any mouse button, is down as far as this PC's programs know.
+    fn key_down(&self, vk: u8) -> bool;
+    fn button_down(&self) -> bool;
     /// A full-screen or excluded program is in front.
     fn blocked(&self, settings: &Settings) -> bool;
     /// What a drag that came from another PC is carrying, while it runs here.
@@ -132,6 +135,16 @@ pub enum Mode {
     Remote(String),
     /// That PC drives this one.
     Controlled(String),
+}
+
+/// What the cursor is after while an administrator window keeps input from us.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Reach {
+    Nothing,
+    /// It rests against this edge, with a PC behind it.
+    Edge(Edge),
+    /// It is on another PC already.
+    Away,
 }
 
 /// A key or button release goes wherever its press went, even if the cursor moved in between.
@@ -173,7 +186,7 @@ pub struct Core {
     pub recording: bool,
     /// The PC that has the cursor. Empty means this one, until something says otherwise.
     pub active: String,
-    /// Cursor position while controlled; the real one lags behind injection.
+    /// Cursor position while controlled, as the real one lags behind injection, or where it came home.
     pos: Point,
     keys: [Owner; 256],
     buttons: [Owner; 5],
@@ -189,6 +202,8 @@ pub struct Core {
     /// Scrolling that does not make a whole step yet, vertical and horizontal.
     steps: [i32; 2],
     last_peer: String,
+    /// Where the cursor was before we last moved it far, and when.
+    moved_from: Option<(Point, Instant)>,
 }
 
 /// One step of a mouse wheel.
@@ -219,6 +234,7 @@ impl Core {
             rest: (0, 0, 0, 0),
             steps: [0; 2],
             last_peer: String::new(),
+            moved_from: None,
         }
     }
 
@@ -289,8 +305,71 @@ impl Core {
         allowed.then_some((edge, peer))
     }
 
+    /// Forgets keys and buttons that went up unseen. Otherwise their next press would stay here too.
+    fn forget_released(&mut self, h: &dyn Host) {
+        for vk in 0..=255u8 {
+            if self.keys[vk as usize] == Owner::Here && !h.key_down(vk) {
+                self.keys[vk as usize] = Owner::Nobody;
+            }
+        }
+        if !h.button_down() {
+            self.buttons.iter_mut().filter(|b| **b == Owner::Here).for_each(|b| *b = Owner::Nobody);
+        }
+    }
+
+    /// Input is visible again after an administrator window or prompt hid it.
+    pub fn regained(&mut self, h: &mut dyn Host) {
+        self.forget_released(h);
+        // Whether these are still held is unknown, because this PC never saw them go down.
+        let remote = match &self.mode {
+            Mode::Remote(peer) => Some(peer.clone()),
+            _ => None,
+        };
+        for vk in 0..=255u8 {
+            if self.keys[vk as usize] == Owner::Peer {
+                self.keys[vk as usize] = Owner::Nobody;
+                if let Some(peer) = &remote {
+                    h.send(peer, Msg::Key { vk, scan: 0, extended: false, down: false });
+                }
+            }
+        }
+        for button in 0..5 {
+            if self.buttons[button] == Owner::Peer {
+                self.buttons[button] = Owner::Nobody;
+                if let Some(peer) = &remote {
+                    h.send(peer, Msg::Button { button: button as u8, down: false });
+                }
+            }
+        }
+    }
+
+    pub fn reach(&self, h: &dyn Host) -> Reach {
+        match self.mode {
+            Mode::Remote(_) => return Reach::Away,
+            Mode::Controlled(_) => return Reach::Nothing,
+            Mode::Local => {}
+        }
+        let (s, r, at) = (h.settings(), h.desktop(), h.cursor());
+        let touches = |e: &Edge| {
+            let (dx, dy) = match e {
+                Edge::Left => (-1, 0),
+                Edge::Right => (1, 0),
+                Edge::Top => (0, -1),
+                Edge::Bottom => (0, 1),
+            };
+            e.crossed(r, (at.0 + dx, at.1 + dy)) && !(s.skip_corners && e.near_corner(r, at))
+        };
+        let leads = |e: &Edge| self.neighbor(h, *e).is_some_and(|n| h.connected(&n));
+        match EDGES.into_iter().find(|e| touches(e) && leads(e)) {
+            Some(edge) if s.edge_switching && !self.paused && !h.blocked(&s) => Reach::Edge(edge),
+            _ => Reach::Nothing,
+        }
+    }
+
     fn go_remote(&mut self, h: &mut dyn Host, peer: &str, from: &str, frac: f32, drag: Option<Payload>) {
+        self.forget_released(h);
         let locks = h.settings().sync_lock_keys.then(|| h.locks());
+        self.moved_from = Some((h.cursor(), h.now()));
         self.mode = Mode::Remote(peer.into());
         self.last_peer = peer.into();
         self.pushing = None;
@@ -303,10 +382,15 @@ impl Core {
 
     fn come_home(&mut self, h: &mut dyn Host, at: Option<Point>) {
         self.mode = Mode::Local;
-        h.act(Act::Hide);
+        // First, because hiding may return the focus to an administrator window, and then Windows
+        // no longer lets us move the cursor.
+        self.moved_from = None;
         if let Some(at) = at {
+            self.moved_from = Some((h.cursor(), h.now()));
+            self.pos = at;
             h.act(Act::Warp(at));
         }
+        h.act(Act::Hide);
         let me = h.name();
         self.set_active(h, &me);
     }
@@ -399,10 +483,26 @@ impl Core {
         }
     }
 
+    /// Whether `at` was worked out before we moved the cursor to `to`. Windows would put the cursor
+    /// back there, so such a movement has to be dropped.
+    fn outdated(&mut self, h: &dyn Host, at: Point, to: Point) -> bool {
+        let Some((from, when)) = self.moved_from else { return false };
+        let distance = |a: Point, b: Point| (a.0 as i64 - b.0 as i64).pow(2) + (a.1 as i64 - b.1 as i64).pow(2);
+        let outdated = h.now().duration_since(when) < Duration::from_millis(300) && distance(at, from) < distance(at, to);
+        if !outdated {
+            // Movements arrive in order, so the later ones are right as well.
+            self.moved_from = None;
+        }
+        outdated
+    }
+
     fn mouse_moved(&mut self, h: &mut dyn Host, at: Point) -> bool {
         match self.mode.clone() {
             Mode::Remote(peer) => {
                 let (x, y) = h.cursor();
+                if self.outdated(h, at, (x, y)) {
+                    return true;
+                }
                 let speed = h.settings().cursor_speed.0;
                 let dx = scale(at.0 - x, speed, &mut self.rest.0);
                 let dy = scale(at.1 - y, speed, &mut self.rest.1);
@@ -416,6 +516,9 @@ impl Core {
                 false
             }
             Mode::Local => {
+                if self.outdated(h, at, self.pos) {
+                    return true;
+                }
                 if h.peers().is_empty() {
                     return false;
                 }
@@ -807,6 +910,8 @@ mod tests {
         acts: Vec<Act>,
         down: Vec<usize>,
         keys: Vec<u8>,
+        /// Physical keys this PC saw go down.
+        held: Vec<u8>,
     }
 
     impl Host for Pc {
@@ -817,6 +922,8 @@ mod tests {
         fn cursor(&self) -> Point { self.cursor }
         fn now(&self) -> Instant { self.now }
         fn locks(&self) -> u8 { 0 }
+        fn key_down(&self, vk: u8) -> bool { self.held.contains(&vk) }
+        fn button_down(&self) -> bool { !self.down.is_empty() }
         fn blocked(&self, _: &Settings) -> bool { self.blocked }
         fn dragging(&self) -> Option<Payload> { self.drag.clone() }
         fn abort_pending_drag(&mut self) -> bool { false }
@@ -847,7 +954,7 @@ mod tests {
             let settings = Settings { left: left.into(), right: right.into(), ..Default::default() };
             let pc = Pc {
                 name, settings, cursor: (500, 500), drag: None, blocked: false, online: online.to_vec(), now: Instant::now(),
-                out: vec![], acts: vec![], down: vec![], keys: vec![],
+                out: vec![], acts: vec![], down: vec![], keys: vec![], held: vec![],
             };
             (Core::new(), pc)
         };
@@ -871,6 +978,8 @@ mod tests {
         /// Moves PC `i`'s physical mouse. Returns whether the event was kept from its programs.
         fn push(&mut self, i: usize, dx: i32, dy: i32) -> bool {
             let (core, pc) = &mut self.0[i];
+            // These big steps stand for a longer movement, long after any jump.
+            core.moved_from = None;
             let at = (pc.cursor.0 + dx, pc.cursor.1 + dy);
             let kept = core.mouse(pc, Mouse::Move(at));
             if !kept {
@@ -892,6 +1001,10 @@ mod tests {
         fn key(&mut self, i: usize, vk: u8, down: bool) -> bool {
             let (core, pc) = &mut self.0[i];
             let kept = core.key(pc, KeyEvent { vk, scan: 1, extended: false, down });
+            pc.held.retain(|k| *k != vk);
+            if down && !kept {
+                pc.held.push(vk);
+            }
             self.settle();
             kept
         }
@@ -1109,6 +1222,75 @@ mod tests {
             let wheel = |a: &Act| if let Act::Wheel(d, h) = a { Some((*d, *h)) } else { None };
             assert_eq!(net.0[1].1.acts.iter().filter_map(wheel).collect::<Vec<_>>(), expected);
         }
+    }
+
+    /// Ctrl+Shift+Esc opens Task Manager, and Windows never tells us that the keys went up.
+    #[test]
+    fn keys_released_out_of_sight_do_not_stay_here() {
+        let mut net = row();
+        for vk in [0xA2, 0xA0, 0x1B] {
+            assert!(!net.key(0, vk, true));
+        }
+        net.0[0].1.held.clear();
+        net.push(0, 600, 0);
+        for vk in [0xA2, 0xA0, 0x0D] {
+            net.key(0, vk, true);
+        }
+        assert_eq!(net.0[1].1.keys, [0xA2, 0xA0, 0x0D], "the other PC gets Ctrl+Shift+Enter");
+        // Released behind an administrator prompt on this PC: nothing stays held over there.
+        let (core, pc) = &mut net.0[0];
+        core.regained(pc);
+        net.settle();
+        assert!(net.0[1].1.keys.is_empty());
+        assert!(net.key(0, 0xA2, true), "and the next press goes there again");
+        assert_eq!(net.0[1].1.keys, [0xA2]);
+    }
+
+    #[test]
+    fn coming_home_moves_the_cursor_before_giving_the_focus_back() {
+        let mut net = row();
+        net.push(0, 600, 0);
+        net.0[0].1.acts.clear();
+        net.push(0, -100, 0);
+        assert_eq!(net.0[0].0.mode, Mode::Local);
+        assert!(matches!(net.0[0].1.acts[..2], [Act::Warp((997, _)), Act::Hide]), "{:?}", net.0[0].1.acts);
+    }
+
+    #[test]
+    fn movements_from_before_a_jump_are_dropped() {
+        let mut net = row();
+        let moved = |net: &mut Net, at| {
+            let (core, pc) = &mut net.0[0];
+            let kept = core.mouse(pc, Mouse::Move(at));
+            net.settle();
+            kept
+        };
+        net.0[0].1.cursor = (990, 500);
+        net.push(0, 20, 0);
+        let there = net.0[1].1.cursor;
+        assert!(moved(&mut net, (995, 500)));
+        assert_eq!(net.0[1].1.cursor, there, "no leap on the other PC");
+        net.push(0, -30, 0);
+        assert_eq!((net.0[0].0.mode.clone(), net.0[0].1.cursor), (Mode::Local, (997, 500)));
+        assert!(moved(&mut net, (495, 500)), "would put the cursor back mid-screen");
+        assert!(!moved(&mut net, (990, 500)));
+        assert!(!moved(&mut net, (400, 500)), "later movements are free");
+    }
+
+    #[test]
+    fn reach_is_an_edge_with_a_pc_behind_it() {
+        let mut net = row();
+        let reach = |net: &Net| net.0[0].0.reach(&net.0[0].1);
+        for (at, expected) in [((500, 500), Reach::Nothing), ((999, 500), Reach::Edge(Edge::Right)), ((998, 500), Reach::Nothing), ((0, 500), Reach::Nothing)] {
+            net.0[0].1.cursor = at;
+            assert_eq!(reach(&net), expected);
+        }
+        net.0[0].1.cursor = (999, 500);
+        net.0[0].0.paused = true;
+        assert_eq!(reach(&net), Reach::Nothing);
+        net.0[0].0.paused = false;
+        net.push(0, 5, 0);
+        assert_eq!(reach(&net), Reach::Away);
     }
 
     #[test]
