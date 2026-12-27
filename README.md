@@ -3,7 +3,7 @@
 One mouse and keyboard for several Windows PCs, with drag and drop and a shared clipboard. Push the
 mouse out of one screen and it appears on the next PC. Written in Rust, free, and without a server.
 
-**[Download the latest release](https://github.com/rpxexe/glide--a-mouse-and-keyboard-sharing-software/releases/latest)**
+**[Download the latest release](https://github.com/rpxexe/glide/releases/latest)**
 
 ![Glide showing two connected PCs](docs/images/my-pcs.png)
 
@@ -21,7 +21,7 @@ mouse out of one screen and it appears on the next PC. Written in Rust, free, an
 
 ## Setup
 
-1. Download `GlideSetup.exe` and `glide.sig` from the [latest release](https://github.com/rpxexe/glide--a-mouse-and-keyboard-sharing-software/releases/latest) into the
+1. Download `GlideSetup.exe` and `glide.sig` from the [latest release](https://github.com/rpxexe/glide/releases/latest) into the
    same folder on each PC, and start `GlideSetup.exe`. Windows warns about an unknown publisher, because
    the program has no code-signing certificate. To use Glide without installing, start `glide.exe`.
 2. Click **Add a PC** on both PCs. The PC you already use shows a code; type it on the new one.
