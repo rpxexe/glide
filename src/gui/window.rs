@@ -89,6 +89,8 @@ const ID_NOTE: i32 = 103;
 const ID_PROTECTED: i32 = 104;
 const ID_LOG: i32 = 105;
 const ID_EXTRA: i32 = 106;
+const ID_CHECK: i32 = 107;
+const ID_FOUND: i32 = 108;
 const ID_ADD: i32 = ID_PRIMARY;
 
 thread_local! {
@@ -159,6 +161,8 @@ pub unsafe fn open() -> Result<()> {
     b.add(layout::CLASS, "", WS_TABSTOP.0, ID_LAYOUT, (LEFT, 118, layout::WIDTH, layout::HEIGHT));
     b.primary("Add a PC", ID_ADD, (LEFT, 350, 150, 38));
     b.button("", BS_PUSHBUTTON, ID_EXTRA, (LEFT + 164, 350, 190, 38));
+    b.button("Check for updates", BS_PUSHBUTTON, ID_CHECK, (LEFT, 494, 150, 32));
+    b.styled(b.font, "", ID_FOUND, (LEFT + 164, 500, CONTENT - 164, 44));
     if current.switch_key.is_some() {
         let tip = format!("Tip: {} always brings the mouse back.", current.show("switch_key"));
         b.hint(&tip, (LEFT, 448, CONTENT, 22));
@@ -228,6 +232,15 @@ pub unsafe fn open() -> Result<()> {
     SetTimer(window, 1, 1000, None);
     b.show(WIDTH, HEIGHT);
     let _ = SetFocus(item(window, ID_ADD));
+    Ok(())
+}
+
+/// Checks for updates where the result can be seen.
+pub unsafe fn check_updates() -> Result<()> {
+    open()?;
+    show_page(WINDOW.get(), 0);
+    update::check_now();
+    refresh(WINDOW.get());
     Ok(())
 }
 
@@ -387,6 +400,7 @@ unsafe fn refresh(window: HWND) {
     let (title, advice) = situation();
     set_text(item(window, ID_TITLE), &title);
     set_text(item(window, ID_STATUS), advice);
+    set_text(item(window, ID_FOUND), &update::found());
     show_extra(window);
     let (left, problem) = NOTE.get();
     if left == 1 {
@@ -421,6 +435,10 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     }
                 }
                 ID_EXTRA => extra().1(),
+                ID_CHECK => {
+                    update::check_now();
+                    refresh(window);
+                }
                 ID_PROTECTED => allow_protected(),
                 ID_LOG => open_log(),
                 ID_LAYOUT => {

@@ -17,6 +17,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINF
 pub const SIGNATURE_FILE: &str = "glide.sig";
 const PUBLIC: &str = include_str!("../update.pub");
 const LARGEST: usize = 64 << 20;
+/// Always leads to the newest release. Contacted only when the user asks for a check.
+const GITHUB: &str = "https://github.com/rpxexe/glide/releases/latest/download";
 /// How long to leave the website alone, and a paired PC that connects again.
 const EVERY: Duration = Duration::from_secs(6 * 3600);
 const ASK_AGAIN: Duration = Duration::from_secs(60);
@@ -56,6 +58,9 @@ fn claims_newer(signature: &[u8]) -> bool {
 
 /// Gets signature and program through `fetch`, checks them, and keeps them for `apply`.
 fn collect(mut fetch: impl FnMut(&str) -> io::Result<Vec<u8>>, from: &str) -> io::Result<()> {
+    // One at a time, so that program and signature on the disk belong together.
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap();
     let signature = fetch(SIGNATURE_FILE)?;
     if !claims_newer(&signature) {
         return Ok(());
@@ -69,7 +74,49 @@ fn collect(mut fetch: impl FnMut(&str) -> io::Result<Vec<u8>>, from: &str) -> io
     Ok(())
 }
 
+// ---- when the user asks ----
+
+static CHECKING: AtomicBool = AtomicBool::new(false);
+/// What the last check found, in words for the user.
+static FOUND: Mutex<String> = Mutex::new(String::new());
+
+pub fn found() -> String {
+    FOUND.lock().unwrap().clone()
+}
+
+/// Asks the connected PCs and GitHub now, in the background. `found` tells how it went.
+pub fn check_now() {
+    if CHECKING.swap(true, SeqCst) {
+        return;
+    }
+    *FOUND.lock().unwrap() = "Checking\u{2026}".into();
+    std::thread::spawn(|| {
+        for address in connected() {
+            if let Err(e) = collect(|name| ask(address, &link::key(), name), &address.to_string()) {
+                log!("no update from {address}: {e}");
+            }
+        }
+        let github = collect(|name| download(&format!("{GITHUB}/{name}")), "GitHub").inspect_err(|e| log!("no update from GitHub: {e}"));
+        *FOUND.lock().unwrap() = verdict(available(), github.is_ok());
+        CHECKING.store(false, SeqCst);
+    });
+}
+
+fn verdict(version: Option<String>, github: bool) -> String {
+    match version {
+        Some(version) => format!("Version {version} is ready. Click \u{201c}Update to {version}\u{201d}."),
+        None if github => format!("You have the newest version ({}).", env!("CARGO_PKG_VERSION")),
+        // The other PCs alone cannot tell what the newest version is.
+        None => "Could not check on GitHub. Is this PC online? The log has the details.".into(),
+    }
+}
+
 // ---- from paired PCs ----
+
+fn connected() -> Vec<SocketAddr> {
+    let port = settings::get().port.0 as u16;
+    link::peers().iter().filter_map(|p| link::address(p)).map(|ip| (ip, port).into()).collect()
+}
 
 /// Asks a PC of our group, at most once a minute.
 pub fn consider(address: SocketAddr, key: Key) {
@@ -142,8 +189,7 @@ pub fn start() {
             std::thread::sleep(Duration::from_secs(30));
             // PCs that stay connected would otherwise never be asked again.
             if round % 20 == 0 {
-                let port = settings::get().port.0 as u16;
-                link::peers().iter().filter_map(|p| link::address(p)).for_each(|ip| consider((ip, port).into(), link::key()));
+                connected().into_iter().for_each(|address| consider(address, link::key()));
             }
             if available().is_some() && automatic() && quiet() {
                 log!("installing the update");
@@ -319,6 +365,13 @@ mod tests {
             assert_eq!(parse_version(bad), None);
         }
         assert!(!claims_newer(b"0.0.1\nxx") && claims_newer(b"999.0.0\nxx"));
+    }
+
+    #[test]
+    fn a_check_does_not_claim_more_than_it_knows() {
+        assert!(verdict(Some("9.0.0".into()), false).contains("Update to 9.0.0"));
+        assert!(verdict(None, true).contains("newest"));
+        assert!(!verdict(None, false).contains("newest"));
     }
 
     #[test]

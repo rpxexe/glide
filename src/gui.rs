@@ -403,6 +403,7 @@ unsafe fn show_menu(window: HWND) -> Result<()> {
     add(1, "Open Glide", MF_STRING)?;
     add(2, "Add a PC…", MF_STRING)?;
     add(3, "Keep the mouse on this PC", if input::paused() { MF_CHECKED } else { MF_STRING })?;
+    add(7, "Check for updates", MF_STRING)?;
     add(0, "", MF_SEPARATOR)?;
     add(5, "Exit", MF_STRING)?;
     SetMenuDefaultItem(menu, 1, 0)?;
@@ -418,6 +419,7 @@ unsafe fn show_menu(window: HWND) -> Result<()> {
         3 => input::toggle_pause(),
         5 => input::quit(),
         6 => update_now(),
+        7 => window::check_updates()?,
         n if n >= 200 => input::secure_attention(&guards[n - 200]),
         n if n >= 100 => input::jump(&peers[n - 100]),
         _ => {}

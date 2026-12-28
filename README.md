@@ -86,6 +86,9 @@ An installed copy asks paired PCs, and a web folder if you enter one, for a newe
 only what is signed with the key that belongs to `update.pub`, never an older version, and asks before
 installing, with a message by the clock. So a new release has to be installed on one PC only.
 
+**Check for updates**, in the window and in the menu of the icon by the clock, asks your connected PCs
+and the newest release on GitHub right away. Glide contacts GitHub only when you click it.
+
 Where **Sign-in and administrator screens** are allowed, it does not ask: the service there already has
 the rights, checks the signature itself, and installs the update once that PC was not used and copied no
 files for five minutes. Glide then restarts by itself. Files copied on one PC but not yet pasted on
