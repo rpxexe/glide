@@ -4,11 +4,11 @@
 //! Acts always run on the window thread, in order, and never while `CORE` is locked: our own
 //! hooks see injected events too.
 
-use crate::core::{Act, Area, Core, Host, KeyEvent, Mouse, Point, Reach};
+use crate::core::{Act, Area, Core, Host, KeyEvent, Mode, Mouse, Point, Reach};
 use crate::dnd::{self, Catcher};
 use crate::motion::{self, Motion};
 use crate::net::{Edge, Msg, Payload, Power};
-use crate::settings::{self, Settings};
+use crate::settings::{self, Hotkey, Settings};
 use crate::{guard, link, log, together, wheel};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -302,6 +302,60 @@ thread_local! {
     /// An administrator window had the focus, so keys may have gone up unseen.
     static HIDDEN: Cell<bool> = const { Cell::new(false) };
     static WARNED: Cell<bool> = const { Cell::new(false) };
+    /// The shortcuts Windows watches for us meanwhile. Their ids are the positions here.
+    static SHORTCUTS: RefCell<Vec<Hotkey>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The hooks see no keys then, but shortcuts registered with Windows still arrive.
+fn register_shortcuts(window: HWND) {
+    if SHORTCUTS.with_borrow(|s| !s.is_empty()) {
+        return;
+    }
+    let s = settings::get();
+    let keys: Vec<Hotkey> =
+        [s.switch_key, s.pause_key, s.lock_key].into_iter().flatten().chain(s.jump_keys.iter().map(|(_, key)| *key)).collect();
+    for (id, key) in keys.iter().enumerate() {
+        let mut mods = MOD_NOREPEAT;
+        for (held, flag) in [(key.mods.ctrl, MOD_CONTROL), (key.mods.alt, MOD_ALT), (key.mods.shift, MOD_SHIFT), (key.mods.win, MOD_WIN)] {
+            if held {
+                mods |= flag;
+            }
+        }
+        // Fails when another program has it already; then it stays that program's.
+        let _ = unsafe { RegisterHotKey(window, id as i32, mods, key.vk as u32) };
+    }
+    SHORTCUTS.set(keys);
+}
+
+fn unregister_shortcuts(window: HWND) {
+    for id in 0..SHORTCUTS.take().len() {
+        let _ = unsafe { UnregisterHotKey(window, id as i32) };
+    }
+}
+
+fn on_shortcut(window: HWND, id: usize) {
+    let Some(key) = SHORTCUTS.with_borrow(|s| s.get(id).copied()) else { return };
+    let (s, front) = (settings::get(), unsafe { GetForegroundWindow() });
+    let stays = s.pause_key == Some(key) || s.lock_key == Some(key) || CORE.lock().unwrap().mode != Mode::Local;
+    let take = !stays && TAKEN.get().is_none() && guard::above(front, window);
+    if take {
+        // Before the cursor goes: with that window in front we could neither move nor read the mouse.
+        // Windows lets the program whose shortcut was pressed take the focus.
+        let (x, y) = cursor();
+        place_overlay(window, Area { left: x, top: y, right: x + 1, bottom: y + 1 });
+        unsafe {
+            let _ = SetForegroundWindow(window);
+            if GetForegroundWindow() != window {
+                let _ = ShowWindow(window, SW_HIDE);
+                return log!("a shortcut did nothing: the focus could not be moved from an administrator window");
+            }
+        }
+        TAKEN.set(Some((front, Instant::now())));
+    }
+    with(|core, h| core.shortcut(h, key));
+    if take && !matches!(CORE.lock().unwrap().mode, Mode::Remote(_)) {
+        give_focus_back(window);
+    }
 }
 
 fn give_focus_back(window: HWND) {
@@ -366,8 +420,10 @@ fn watch_front(window: HWND) {
         unsafe {
             let _ = KillTimer(window, FRONT_TIMER);
         }
+        unregister_shortcuts(window);
         return;
     }
+    register_shortcuts(window);
     match reach {
         Reach::Nothing => DECLINED.set(false),
         Reach::Edge(_) if DECLINED.get() => {}
@@ -641,6 +697,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             with(|core, h| core.mouse(h, Mouse::Wheel(delta, msg == WM_MOUSEHWHEEL)));
         }
         APP_ACTS => run_acts(window),
+        WM_HOTKEY => on_shortcut(window, wp.0),
         APP_GLIDE => {
             TICKING.set(false);
             go(MOTION.with_borrow_mut(|m| m.step(Instant::now())));

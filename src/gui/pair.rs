@@ -8,6 +8,7 @@ const ID_ENTER: i32 = 212;
 const ID_ADDRESS: i32 = 213;
 const ID_BACK: i32 = 215;
 const ID_RESULT: i32 = 216;
+const ID_GUIDE: i32 = 217;
 const ID_JOIN: i32 = ID_PRIMARY;
 const ID_DONE: i32 = ID_PRIMARY + 1;
 const WIDTH: i32 = 520;
@@ -82,7 +83,10 @@ unsafe fn go(window: HWND, step: Step) {
             b.styled(b.font, "", ID_RESULT, (24, 184, WIDTH - 48, 44));
             // Only shown when searching failed.
             b.edit(ID_ADDRESS, (24, 252, 220, 27));
-            let _ = ShowWindow(item(window, ID_ADDRESS), SW_HIDE);
+            b.button("How to fix this", BS_PUSHBUTTON, ID_GUIDE, (256, 250, 150, 32));
+            for id in [ID_ADDRESS, ID_GUIDE] {
+                let _ = ShowWindow(item(window, id), SW_HIDE);
+            }
             b.button("Back", BS_PUSHBUTTON, ID_BACK, (24, bottom, 100, 32));
             b.button("Cancel", BS_PUSHBUTTON, IDCANCEL.0, (WIDTH - 236, bottom, 100, 32));
             b.primary("Add", ID_JOIN, (WIDTH - 124, bottom, 100, 32));
@@ -143,6 +147,7 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             ID_SHOW => go(window, Step::ShowCode),
             ID_TYPE => go(window, Step::TypeCode),
             ID_NEW_CODE => new_code(window),
+            ID_GUIDE => connection_guide(),
             // Enter key.
             1 if !item(window, ID_DONE).is_invalid() => {
                 let _ = DestroyWindow(window);
@@ -164,7 +169,9 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     Ok(text) => go(window, Step::Done(&text)),
                     Err(problem) => {
                         if problem == link::NOT_FOUND {
-                            let _ = ShowWindow(item(window, ID_ADDRESS), SW_SHOW);
+                            for id in [ID_ADDRESS, ID_GUIDE] {
+                                let _ = ShowWindow(item(window, id), SW_SHOW);
+                            }
                         }
                         set_text(item(window, ID_RESULT), &problem);
                         let _ = EnableWindow(item(window, ID_JOIN), true);

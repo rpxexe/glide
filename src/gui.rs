@@ -302,6 +302,28 @@ unsafe fn update_tray(window: HWND, action: NOTIFY_ICON_MESSAGE) -> bool {
     done
 }
 
+/// Tells the user once that an update waits. Clicking the message installs it.
+unsafe fn announce_update(window: HWND) {
+    thread_local! {
+        static ANNOUNCED: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+    let Some(version) = update::available().filter(|v| ANNOUNCED.with_borrow(|a| a.as_ref() != Some(v))) else { return };
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    let put = |to: &mut [u16], text: &str| to.iter_mut().zip(text.encode_utf16()).for_each(|(to, from)| *to = from);
+    put(&mut data.szInfoTitle, &format!("Glide {version} is ready"));
+    put(&mut data.szInfo, "Click here to update this PC.");
+    if Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() {
+        ANNOUNCED.set(Some(version));
+    }
+}
+
 fn update_now() {
     std::thread::spawn(|| {
         if let Err(e) = update::apply() {
@@ -326,6 +348,27 @@ fn allow_protected() {
         }
         if let Err(e) = install::run_elevated("--protected") {
             log!("protected screens: {e}");
+        }
+    });
+}
+
+/// What to check when PCs do not find each other.
+fn connection_guide() {
+    std::thread::spawn(|| {
+        let open = ask(
+            "Check this on both PCs:\n\n\
+             1.  The PC is on and Glide is open.\n\n\
+             2.  Both PCs use the same Wi-Fi or network. Guest Wi-Fi often keeps PCs apart.\n\n\
+             3.  Windows treats the network as Private. On a Public network it blocks your other PCs:\n\
+             \u{2022}  Open Settings > Network & Internet.\n\
+             \u{2022}  Click Properties at the network you are connected to.\n\
+             \u{2022}  Under Network profile, choose Private.\n\n\
+             Choose Private only on a network you trust, such as at home or in the office, never in a caf\u{e9} or hotel.\n\n\
+             PCs you added before then connect by themselves within a few seconds.\n\n\
+             Open the Windows network settings now?",
+        );
+        if open {
+            unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:network-status"), None, None, SW_SHOWNORMAL) };
         }
     });
 }
@@ -384,6 +427,10 @@ unsafe extern "system" fn tray_proc(window: HWND, msg: u32, wp: WPARAM, lp: LPAR
     let result = match msg {
         APP_TRAY if lp.0 as u32 == WM_RBUTTONUP => show_menu(window),
         APP_TRAY if lp.0 as u32 == WM_LBUTTONUP => window::open(),
+        APP_TRAY if lp.0 as u32 == NIN_BALLOONUSERCLICK => {
+            update_now();
+            Ok(())
+        }
         APP_OPEN => window::open(),
         APP_EXIT => {
             input::quit();
@@ -395,6 +442,7 @@ unsafe extern "system" fn tray_proc(window: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if STATUS.with_borrow(|s| *s != now) && (update_tray(window, NIM_MODIFY) || update_tray(window, NIM_ADD)) {
                 STATUS.set(now);
             }
+            announce_update(window);
             Ok(())
         }
         WM_DESTROY => {

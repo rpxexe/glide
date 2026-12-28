@@ -32,7 +32,7 @@ const fn row(page: usize, key: &'static str, label: &'static str, kind: Kind, hi
     Row { page, key, label, kind, hint }
 }
 
-const SPEED: Kind = Choice(&[("50", "Slow"), ("100", "Normal"), ("150", "Fast"), ("200", "Very fast")]);
+const SPEED: Kind = Choice(&[("50", "Slow"), ("100", "Normal"), ("125", "A little faster"), ("150", "Fast"), ("200", "Very fast")]);
 
 const ROWS: &[Row] = &[
     row(0, "left", "PC on the left", Side(0), ""),
@@ -256,13 +256,22 @@ unsafe fn show_page(window: HWND, page: usize) {
     let _ = InvalidateRect(window, None, true);
 }
 
-/// The second button: an update, or installing, or nothing.
+fn alone() -> bool {
+    !layout::known().is_empty() && input::reachable().is_empty()
+}
+
+/// The second button: an update, or help, or installing, or nothing. Returns its text and action.
+fn extra() -> (String, fn()) {
+    match update::available() {
+        Some(version) => (format!("Update to {version}"), update_now),
+        None if alone() => ("How to fix this".into(), connection_guide),
+        None if !install::installed() => ("Install on this PC".into(), install_now),
+        None => (String::new(), || {}),
+    }
+}
+
 unsafe fn show_extra(window: HWND) {
-    let text = match update::available() {
-        Some(version) => format!("Update to {version}"),
-        None if !install::installed() => "Install on this PC".into(),
-        None => String::new(),
-    };
+    let (text, _) = extra();
     let button = item(window, ID_EXTRA);
     set_text(button, &text);
     let _ = ShowWindow(button, if !text.is_empty() && PAGE.get() == 0 { SW_SHOW } else { SW_HIDE });
@@ -411,8 +420,7 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         log!("window problem: {e}");
                     }
                 }
-                ID_EXTRA if update::available().is_some() => update_now(),
-                ID_EXTRA => install_now(),
+                ID_EXTRA => extra().1(),
                 ID_PROTECTED => allow_protected(),
                 ID_LOG => open_log(),
                 ID_LAYOUT => {

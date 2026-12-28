@@ -69,6 +69,8 @@ enum Way {
 struct Guard {
     tx: Sender<Event>,
     protected: bool,
+    /// The side its cursor was last pushed out of, on the way to a third PC.
+    pushed: Option<Edge>,
     /// Which way each held button and key went down, so its release follows.
     buttons: [Way; 5],
     keys: [Way; 256],
@@ -76,7 +78,7 @@ struct Guard {
 
 impl Guard {
     fn new(tx: Sender<Event>) -> Guard {
-        Guard { tx, protected: false, buttons: [Way::None; 5], keys: [Way::None; 256] }
+        Guard { tx, protected: false, pushed: None, buttons: [Way::None; 5], keys: [Way::None; 256] }
     }
 
     /// Sends `msg` if it belongs here. `linked` is whether a normal Glide runs over there too.
@@ -128,7 +130,17 @@ pub fn peers() -> Vec<String> {
 pub fn route(peer: &str, msg: &Msg) -> bool {
     let linked = link::connected(peer);
     let side = EDGES.into_iter().zip(settings::get().edges()).find(|(_, n)| *n == peer).map(|(e, _)| e.opposite());
-    GUARDS.lock().unwrap().get_mut(peer).is_some_and(|g| g.route(msg, side, linked))
+    GUARDS.lock().unwrap().get_mut(peer).is_some_and(|g| {
+        let side = match msg {
+            // Coming back from a third PC. Without a known side it starts in the middle.
+            Msg::Enter { from, .. } if *from != settings::my_name() => g.pushed,
+            _ => side,
+        };
+        if let Msg::Hop { to, .. } = msg {
+            g.pushed = Edge::named(to);
+        }
+        g.route(msg, side, linked)
+    })
 }
 
 /// A PC that allows us to control its protected screens.

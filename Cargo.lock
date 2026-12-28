@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "glide"
-version = "0.3.4"
+version = "0.3.6"
 dependencies = [
  "ed25519-dalek",
  "getrandom",

@@ -35,11 +35,20 @@ For a third PC, do the same again: the new PC is always the one that types the c
 
 ### The other PC is not found
 
-- Both PCs need the same version of Glide and the same network.
-- The installer opens the Windows firewall only for private and domain networks. If your home Wi-Fi is
-  set to **Public**, change it in Windows under **Settings > Network & Internet**. Do this only on a
-  network you trust.
-- Otherwise enter the PC's network address under **Advanced > Addresses of PCs that are not found**.
+This often happens on a new Wi-Fi. Glide shows these steps too, under **How to fix this**. Check them on
+both PCs:
+
+1. The PC is on, and Glide is open. Both PCs run the same version.
+2. Both use the same Wi-Fi or network. Guest Wi-Fi often keeps PCs apart.
+3. Windows treats the network as **Private**. On a Public network it blocks your other PCs:
+   1. Open **Settings > Network & Internet**.
+   2. Click **Properties** at the network you are connected to.
+   3. Under **Network profile**, choose **Private**.
+
+   Do this only on a network you trust, such as at home or in the office, never in a café or hotel.
+
+PCs you added before then connect by themselves within a few seconds. If they do not, enter the other
+PC's network address under **Advanced > Addresses of PCs that are not found**.
 
 Glide uses port 24810, TCP and UDP.
 
@@ -75,7 +84,7 @@ the focus, Windows hides the mouse from normal programs, and only this service l
 
 An installed copy asks paired PCs, and a web folder if you enter one, for a newer version. It accepts
 only what is signed with the key that belongs to `update.pub`, never an older version, and asks before
-installing. So a new release has to be installed on one PC only.
+installing, with a message by the clock. So a new release has to be installed on one PC only.
 
 ## Limits
 
@@ -83,8 +92,8 @@ installing. So a new release has to be installed on one PC only.
 - One PC per screen side.
 - Do not run Glide as administrator: Explorer cannot drag onto an elevated program.
 - With a full-screen program in front, the mouse stays on that PC. Use the shortcut or turn that off.
-- While an administrator window has the focus, the mouse leaves at the screen edge but not with the shortcut.
-- From a sign-in or administrator screen, the mouse can return but not move on to a third PC.
+- From the sign-in screen of a PC where nobody has signed in since it started, the mouse can return but not
+  move on to a third PC at the edge. A shortcut for that PC works.
 - When a PC is locked, the mouse returns once; push it across again to unlock.
 - Backlight dimming and input switching need a monitor with DDC/CI.
 - A file edited after it was first pasted must be copied again before pasting it again.

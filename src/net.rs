@@ -60,6 +60,10 @@ pub enum Msg {
     /// Controlled side to controlling side: the cursor returned to you.
     Leave { frac: f32, drag: Option<Payload> },
     /// Controlled side to controlling side: the cursor moved on to a third PC.
+    ///
+    /// The other way round, the cursor was pushed out of a protected screen of the receiver, through
+    /// the edge named in `to`. Only the receiver knows which PC is there. Versions before 0.3.5
+    /// ignore that, where a new kind of message would end the connection.
     Hop { to: String, frac: f32, drag: Option<Payload> },
     /// The controlling side stops controlling the receiver.
     Release,

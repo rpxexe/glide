@@ -14,7 +14,9 @@ use windows::Win32::Networking::WinHttp::*;
 pub const SIGNATURE_FILE: &str = "glide.sig";
 const PUBLIC: &str = include_str!("../update.pub");
 const LARGEST: usize = 64 << 20;
-const EVERY: Duration = Duration::from_secs(3600);
+/// How long to leave the website alone, and a paired PC that connects again.
+const EVERY: Duration = Duration::from_secs(6 * 3600);
+const ASK_AGAIN: Duration = Duration::from_secs(60);
 /// First byte of a TCP connection that asks for an update, see `link`.
 pub const UPDATE: u8 = 2;
 
@@ -62,14 +64,14 @@ fn collect(mut fetch: impl FnMut(&str) -> io::Result<Vec<u8>>, from: &str) -> io
 
 // ---- from paired PCs ----
 
-/// Asks a PC of our group, at most once an hour.
+/// Asks a PC of our group, at most once a minute.
 pub fn consider(address: SocketAddr, key: Key) {
     static ASKED: Mutex<BTreeMap<SocketAddr, Instant>> = Mutex::new(BTreeMap::new());
     if !settings::get().updates {
         return;
     }
     let mut asked = ASKED.lock().unwrap();
-    if asked.get(&address).is_some_and(|t| t.elapsed() < EVERY) {
+    if asked.get(&address).is_some_and(|t| t.elapsed() < ASK_AGAIN) {
         return;
     }
     asked.insert(address, Instant::now());
@@ -126,7 +128,7 @@ pub fn start() {
                 log!("no update from {base}: {e}");
             }
         }
-        std::thread::sleep(EVERY * 6);
+        std::thread::sleep(EVERY);
     });
 }
 

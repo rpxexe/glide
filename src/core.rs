@@ -32,6 +32,15 @@ impl Edge {
         }
     }
 
+    /// How `Msg::Hop` names an edge.
+    pub fn name(self) -> String {
+        format!("{self:?}")
+    }
+
+    pub fn named(name: &str) -> Option<Edge> {
+        EDGES.into_iter().find(|e| e.name() == name)
+    }
+
     pub fn crossed(self, r: Area, (x, y): Point) -> bool {
         match self {
             Edge::Left => x < r.left,
@@ -59,6 +68,17 @@ impl Edge {
             Edge::Right => (r.right - 3, along(r.top, r.bottom)),
             Edge::Top => (along(r.left, r.right), r.top + 2),
             Edge::Bottom => (along(r.left, r.right), r.bottom - 3),
+        }
+    }
+
+    /// The point just outside the edge.
+    fn beyond(self, r: Area, frac: f32) -> Point {
+        let (x, y) = self.point(r, frac);
+        match self {
+            Edge::Left => (r.left - 1, y),
+            Edge::Right => (r.right, y),
+            Edge::Top => (x, r.top - 1),
+            Edge::Bottom => (x, r.bottom),
         }
     }
 
@@ -565,7 +585,7 @@ impl Core {
             (true, Some(_)) if e.down => Owner::Peer,
             (true, _) => Owner::Here,
         };
-        if e.down && first && self.hotkey(h, e.vk) {
+        if e.down && first && self.hotkey(h, e.vk, None) {
             // Its repeats and release are swallowed too.
             self.keys[slot] = Owner::Peer;
             return true;
@@ -584,27 +604,33 @@ impl Core {
         owner == Owner::Peer
     }
 
-    fn hotkey(&mut self, h: &mut dyn Host, vk: u8) -> bool {
+    /// A shortcut that Windows reported itself, while an administrator window hid the keys from us.
+    pub fn shortcut(&mut self, h: &mut dyn Host, key: Hotkey) {
+        self.hotkey(h, key.vk, Some(key));
+    }
+
+    fn hotkey(&mut self, h: &mut dyn Host, vk: u8, reported: Option<Hotkey>) -> bool {
         let s = h.settings();
+        let pressed = |core: &Core, key| if reported.is_some() { key == reported } else { core.pressed(key, vk) };
         if self.recording {
             return false;
         }
-        if self.pressed(s.pause_key, vk) {
+        if pressed(self, s.pause_key) {
             self.paused = !self.paused;
             return true;
         }
-        if self.pressed(s.lock_key, vk) {
+        if pressed(self, s.lock_key) {
             for peer in h.peers() {
                 h.send(&peer, Msg::Power(Power::LockAll));
             }
             h.act(Act::LockThisPc);
             return true;
         }
-        if let (true, Mode::Remote(peer)) = (self.pressed(s.secure_key, vk), &self.mode) {
+        if let (true, Mode::Remote(peer)) = (pressed(self, s.secure_key), &self.mode) {
             h.send(&peer.clone(), Msg::SecureAttention);
             return true;
         }
-        if self.pressed(s.switch_key, vk) {
+        if pressed(self, s.switch_key) {
             let me = h.name();
             let target = match self.mode {
                 Mode::Remote(_) => me,
@@ -618,7 +644,7 @@ impl Core {
             self.jump(h, &target);
             return true;
         }
-        if let Some((name, _)) = s.jump_keys.iter().find(|(_, key)| self.pressed(Some(*key), vk)) {
+        if let Some((name, _)) = s.jump_keys.iter().find(|(_, key)| pressed(self, Some(*key))) {
             self.jump(h, name);
             return true;
         }
@@ -684,7 +710,14 @@ impl Core {
                 }
             }
             Msg::Hop { to, frac, drag } => {
-                if self.mode == Mode::Remote(sender.into()) {
+                if self.mode == Mode::Controlled(sender.into()) {
+                    let beyond = Edge::named(&to).map(|e| e.beyond(h.desktop(), frac));
+                    if let Some((_, next)) = beyond.and_then(|at| self.exit(h, at)) {
+                        self.hand_over(h, sender, next, frac, None);
+                    }
+                } else if self.mode == Mode::Remote(sender.into()) {
+                    // Whatever a protected screen there still holds down.
+                    h.send(sender, Msg::Release);
                     let drag = drag.filter(|_| self.buttons[0] == Owner::Peer);
                     if to == h.name() || h.connected(&to) {
                         self.go_remote(h, &to, sender, frac, drag);
@@ -792,10 +825,15 @@ impl Core {
 
     /// The cursor left a protected screen of `peer` through `edge`.
     pub fn guard_out(&mut self, h: &mut dyn Host, peer: &str, edge: Edge, frac: f32) {
-        if self.mode == Mode::Remote(peer.into()) && self.edge_of(h, peer) == Some(edge.opposite()) {
+        if self.mode != Mode::Remote(peer.into()) {
+            return;
+        }
+        if self.edge_of(h, peer) == Some(edge.opposite()) {
             h.send(peer, Msg::Release);
             let at = self.entry(h, peer, frac);
             self.come_home(h, Some(at));
+        } else {
+            h.send(peer, Msg::Hop { to: edge.name(), frac, drag: None });
         }
     }
 
@@ -1208,6 +1246,38 @@ mod tests {
         core.resync(pc, "B");
         net.settle();
         assert_eq!(net.modes()[1], controlled("A"));
+    }
+
+    #[test]
+    fn protected_screens_lead_on_to_a_third_pc() {
+        let mut net = row();
+        net.push(0, 600, 0);
+        let out = |net: &mut Net, edge| {
+            let (core, pc) = &mut net.0[0];
+            core.guard_out(pc, "B", edge, 0.25);
+            net.settle();
+        };
+        out(&mut net, Edge::Bottom);
+        assert_eq!(net.modes(), [remote("B"), controlled("A"), Mode::Local], "no PC there");
+        out(&mut net, Edge::Right);
+        assert_eq!(net.modes(), [remote("C"), Mode::Local, controlled("A")]);
+        assert_eq!(net.0[2].1.cursor, (2, 250));
+        net.push(0, -100, 0);
+        assert_eq!(net.modes(), [remote("B"), controlled("A"), Mode::Local], "and back");
+    }
+
+    /// With an administrator window in front, the keys themselves are never seen.
+    #[test]
+    fn shortcuts_reported_by_windows_work_without_the_keys() {
+        let mut net = row();
+        net.0[0].1.settings.set("jump_keys", "C=Ctrl+Alt+3").unwrap();
+        let s = net.0[0].1.settings.clone();
+        for (key, expected) in [(s.switch_key.unwrap(), remote("B")), (s.switch_key.unwrap(), Mode::Local), (s.jump_keys[0].1, remote("C"))] {
+            let (core, pc) = &mut net.0[0];
+            core.shortcut(pc, key);
+            net.settle();
+            assert_eq!(net.modes()[0], expected);
+        }
     }
 
     #[test]
