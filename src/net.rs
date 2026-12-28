@@ -280,11 +280,17 @@ impl Client {
     }
 
     /// The outer error means the connection is gone, the inner one that the peer refused.
-    pub fn call(&mut self, request: &Request) -> io::Result<Result<Vec<u8>, String>> {
-        let reply = self.conn.tx.send(request).and_then(|_| self.conn.rx.recv_raw());
-        let mut reply = reply.inspect_err(|_| {
+    /// Sends all requests before it waits for the first reply, so they share one trip over the network.
+    pub fn call(&mut self, requests: &[Request]) -> io::Result<Vec<Result<Vec<u8>, String>>> {
+        let sent = requests.iter().try_for_each(|r| self.conn.tx.send(r));
+        let replies = sent.and_then(|_| requests.iter().map(|_| self.reply()).collect());
+        replies.inspect_err(|_| {
             let _ = self.control.shutdown(Shutdown::Both);
-        })?;
+        })
+    }
+
+    fn reply(&mut self) -> io::Result<Result<Vec<u8>, String>> {
+        let mut reply = self.conn.rx.recv_raw()?;
         match reply.first() {
             Some(0) => {
                 reply.remove(0);

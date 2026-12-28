@@ -308,6 +308,9 @@ unsafe fn announce_update(window: HWND) {
         static ANNOUNCED: RefCell<Option<String>> = const { RefCell::new(None) };
     }
     let Some(version) = update::available().filter(|v| ANNOUNCED.with_borrow(|a| a.as_ref() != Some(v))) else { return };
+    if update::automatic() {
+        return;
+    }
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: window,
@@ -543,18 +546,19 @@ pub fn protected_window() -> Result<()> {
         b.label(
             "Windows keeps these screens away from normal programs. You can let another PC control them too. \
              That PC can then do anything on this one, so allow only a PC you trust. \
-             It also lets your mouse leave this PC while Task Manager or another administrator window is open.\n\n\
+             It also lets your mouse leave this PC while Task Manager or another administrator window is open, \
+             and Glide installs its updates by itself while nobody uses this PC.\n\n\
              1.  Click Show a code.\n\
              2.  On the other PC click Add a PC, then \u{201c}Type a code\u{201d}, and type it.",
-            (24, 60, 480, 160),
+            (24, 60, 480, 180),
         );
-        b.primary("Show a code", ID_ALLOW, (24, 230, 130, 36));
-        b.styled(b.code, "", ID_CODE, (176, 218, 330, 62));
-        b.hint("", (24, 284, 480, 22));
-        let stop = b.button("Stop allowing", BS_PUSHBUTTON, ID_FORBID, (24, 318, 130, 30));
+        b.primary("Show a code", ID_ALLOW, (24, 250, 130, 36));
+        b.styled(b.code, "", ID_CODE, (176, 238, 330, 62));
+        b.hint("", (24, 304, 480, 22));
+        let stop = b.button("Stop allowing", BS_PUSHBUTTON, ID_FORBID, (24, 338, 130, 30));
         let _ = EnableWindow(stop, service::exists());
-        b.button("Close", BS_PUSHBUTTON, IDCANCEL.0, (414, 318, 90, 30));
-        b.show(528, 366);
+        b.button("Close", BS_PUSHBUTTON, IDCANCEL.0, (414, 338, 90, 30));
+        b.show(528, 386);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if !IsDialogMessageW(window, &msg).as_bool() {

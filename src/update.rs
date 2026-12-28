@@ -2,14 +2,17 @@
 
 use crate::net::{self, bad, Key};
 use crate::signing::{check, parse_version, Version};
-use crate::{input, install, log, settings};
+use crate::{dnd, files, input, install, link, log, service, settings};
 use std::collections::BTreeMap;
-use std::io::{self, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{w, Error, HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::*;
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 
 pub const SIGNATURE_FILE: &str = "glide.sig";
 const PUBLIC: &str = include_str!("../update.pub");
@@ -17,6 +20,10 @@ const LARGEST: usize = 64 << 20;
 /// How long to leave the website alone, and a paired PC that connects again.
 const EVERY: Duration = Duration::from_secs(6 * 3600);
 const ASK_AGAIN: Duration = Duration::from_secs(60);
+/// How long nobody may have used this PC before Glide restarts by itself.
+const QUIET: Duration = Duration::from_secs(5 * 60);
+/// Where the service takes updates, from this PC only.
+const RECEIVER: u16 = 24813;
 /// First byte of a TCP connection that asks for an update, see `link`.
 pub const UPDATE: u8 = 2;
 
@@ -130,6 +137,23 @@ pub fn start() {
         }
         std::thread::sleep(EVERY);
     });
+    std::thread::spawn(|| {
+        for round in 1u32.. {
+            std::thread::sleep(Duration::from_secs(30));
+            // PCs that stay connected would otherwise never be asked again.
+            if round % 20 == 0 {
+                let port = settings::get().port.0 as u16;
+                link::peers().iter().filter_map(|p| link::address(p)).for_each(|ip| consider((ip, port).into(), link::key()));
+            }
+            if available().is_some() && automatic() && quiet() {
+                log!("installing the update");
+                if let Err(e) = hand_over(RECEIVER).and_then(|_| restart()) {
+                    log!("the update was not installed: {e}");
+                    REFUSED.store(true, SeqCst);
+                }
+            }
+        }
+    });
 }
 
 /// Closes WinHTTP handles on every way out.
@@ -185,6 +209,64 @@ fn download(url: &str) -> io::Result<Vec<u8>> {
     }
 }
 
+// ---- applying without asking, through the service ----
+
+/// The service did not take the update, so the user has to be asked after all.
+static REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether an administrator already gave Glide the rights to install updates by itself.
+pub fn automatic() -> bool {
+    settings::get().updates && !REFUSED.load(SeqCst) && install::installed() && service::exists()
+}
+
+fn quiet() -> bool {
+    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, ..Default::default() };
+    let known = unsafe { GetLastInputInfo(&mut last) }.as_bool();
+    let idle = unsafe { GetTickCount() }.wrapping_sub(last.dwTime);
+    known && idle as u128 >= QUIET.as_millis() && !input::away() && !dnd::copying() && !files::moved_within(QUIET)
+}
+
+fn hand_over(port: u16) -> io::Result<()> {
+    let folder = settings::dir();
+    send(port, &std::fs::read(folder.join("update.exe"))?, &std::fs::read(folder.join("update.sig"))?)
+}
+
+fn send(port: u16, program: &[u8], signature: &[u8]) -> io::Result<()> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    for part in [signature, program] {
+        stream.write_all(&(part.len() as u32).to_le_bytes())?;
+        stream.write_all(part)?;
+    }
+    let mut taken = [0];
+    stream.read_exact(&mut taken)?;
+    if taken == [1] { Ok(()) } else { Err(bad("the service refused it, see service.log")) }
+}
+
+pub fn receiver() -> io::Result<TcpListener> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, RECEIVER))
+}
+
+/// Takes one update from `send` and passes it to `install`, which has to check it.
+pub fn receive(mut stream: TcpStream, install: impl FnOnce(&[u8], &[u8]) -> io::Result<()>) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut part = |most: usize| -> io::Result<Vec<u8>> {
+        let mut size = [0; 4];
+        stream.read_exact(&mut size)?;
+        let size = u32::from_le_bytes(size) as usize;
+        if size > most {
+            return Err(bad("the update is too large"));
+        }
+        let mut data = vec![0; size];
+        stream.read_exact(&mut data)?;
+        Ok(data)
+    };
+    let (signature, program) = (part(1024)?, part(LARGEST)?);
+    let result = install(&program, &signature);
+    let _ = stream.write_all(&[result.is_ok() as u8]);
+    result
+}
+
 // ---- applying ----
 
 /// Replaces this program by the waiting update and starts it.
@@ -195,6 +277,11 @@ pub fn apply() -> io::Result<()> {
     } else {
         install::apply_update(&update)?;
     }
+    restart()
+}
+
+/// Starts the program file that took the place of this one.
+fn restart() -> io::Result<()> {
     let mut arguments: Vec<String> = std::env::args().skip(1).filter(|a| a != "--background").collect();
     if let Some(i) = arguments.iter().position(|a| a == "--wait-for") {
         arguments.drain(i..(i + 2).min(arguments.len()));
@@ -249,6 +336,24 @@ mod tests {
         assert!(ask(address, &[8; 32], SIGNATURE_FILE).unwrap().is_empty());
         assert!(ask(address, &[8; 32], "glide.key").is_err());
         assert!(ask(address, &[9; 32], "glide.exe").is_err());
+    }
+
+    #[test]
+    fn the_service_takes_only_what_passes_its_check() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let service = std::thread::spawn(move || {
+            let next = |install: fn(&[u8], &[u8]) -> io::Result<()>| receive(listener.accept().unwrap().0, install).is_ok();
+            let good = next(|program, signature| if (program, signature) == (&[7; 3_000_000], b"sig") { Ok(()) } else { Err(bad("differs")) });
+            // The real check: signed with some other key, and then not an update at all.
+            let forged = next(|p, s| verify_newer(p, s).map(drop).map_err(io::Error::other));
+            (good, forged, next(|_, _| Ok(())))
+        });
+        assert!(send(port, &[7; 3_000_000], b"sig").is_ok());
+        let forged = sign(b"program", "999.0.0", &SigningKey::from_bytes(&[5; 32]));
+        assert!(send(port, b"program", forged.as_bytes()).is_err());
+        TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap().write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(service.join().unwrap(), (true, false, false));
     }
 
     /// Needs the internet, so it only runs on request.

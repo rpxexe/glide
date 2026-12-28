@@ -219,6 +219,11 @@ pub fn is_active() -> bool {
     active.is_empty() || active == settings::my_name() || reachable().is_empty()
 }
 
+/// Whether the mouse and keyboard of this PC control another one.
+pub fn away() -> bool {
+    matches!(CORE.lock().unwrap().mode, Mode::Remote(_))
+}
+
 /// PCs that can be controlled, with or without a normal Glide running there.
 pub fn reachable() -> Vec<String> {
     let mut names = link::peers();

@@ -131,6 +131,7 @@ fn special(args: &[String]) -> Option<Result<(), String>> {
         "--protected" if install::installed() => gui::protected_window().map_err(|e| e.to_string()),
         "--install" => install::install().map_err(text),
         "--uninstall-now" if install::installed() => install::uninstall().map_err(text),
+        "--restart-service" if install::installed() => service::restart().map_err(|e| e.to_string()),
         "--apply-update" => install::apply_update(std::path::Path::new(args.get(1)?)).map_err(text),
         _ => return None,
     };

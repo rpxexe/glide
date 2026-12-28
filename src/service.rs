@@ -2,7 +2,7 @@
 
 use crate::guard::{self, Clients, Event, Report};
 use crate::net::Key;
-use crate::{install, log};
+use crate::{install, log, update};
 use std::fs::File;
 use std::io;
 use std::net::TcpListener;
@@ -197,6 +197,23 @@ pub fn run() -> Result<()> {
     unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }
 }
 
+/// Installs updates that the user's Glide hands over. It may be anyone's program, so only the
+/// signature counts.
+fn take_updates(listener: TcpListener) {
+    for stream in listener.incoming().flatten() {
+        match update::receive(stream, install::put_in_place) {
+            Ok(()) => {
+                log!("installed an update");
+                // The new program does it, because a service cannot start itself again.
+                if let Err(e) = std::process::Command::new(install::program()).arg("--restart-service").spawn() {
+                    log!("the service still runs the old version: {e}");
+                }
+            }
+            Err(e) => log!("refused an update: {e}"),
+        }
+    }
+}
+
 fn work() -> io::Result<()> {
     let key = stored_key().ok_or_else(|| io::Error::other("no key; allow protected screens again"))?;
     let listener = TcpListener::bind(("0.0.0.0", guard::PORT))?;
@@ -212,6 +229,10 @@ fn work() -> io::Result<()> {
             }
         })
     });
+    match update::receiver() {
+        Ok(listener) => drop(thread::spawn(move || take_updates(listener))),
+        Err(e) => log!("updates cannot be installed without asking: {e}"),
+    }
     while !STOP.load(SeqCst) {
         let session = unsafe { WTSGetActiveConsoleSessionId() };
         // No session while users are being switched.

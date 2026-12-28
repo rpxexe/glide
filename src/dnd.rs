@@ -7,10 +7,11 @@
 use crate::files::{self, is_safe, Entry, CHUNK};
 use crate::net::{Payload, Request};
 use crate::{input, link, log, settings};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{implement, w, Error, Result, HRESULT, PCWSTR};
@@ -32,6 +33,16 @@ const MAX_IMAGE: usize = 160 << 20;
 /// How long a copy waits for a lost connection to return before it fails.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+/// How many small files are asked for at once. Together they are no larger than one chunk.
+const AHEAD: usize = 32;
+
+/// Copies that Explorer is busy with, also while it waits for the user to answer a question.
+static COPIES: AtomicI32 = AtomicI32::new(0);
+
+pub fn copying() -> bool {
+    COPIES.load(SeqCst) > 0
+}
+
 fn fail(text: String) -> Error {
     log!("transfer failed: {text}");
     Error::new(E_FAIL, text)
@@ -39,12 +50,18 @@ fn fail(text: String) -> Error {
 
 /// Asks the PC that has the content. Requests name exact offsets, so after a lost connection
 /// a copy simply carries on where it was.
-fn request(origin: &str, request: &Request, patience: Duration) -> Result<Vec<u8>> {
+fn request(origin: &str, wanted: Request, patience: Duration) -> Result<Vec<u8>> {
+    request_all(origin, &[wanted], patience)?.remove(0).map_err(fail)
+}
+
+/// One reply for each request.
+fn request_all(origin: &str, wanted: &[Request], patience: Duration) -> Result<Vec<std::result::Result<Vec<u8>, String>>> {
     let deadline = Instant::now() + patience;
     loop {
+        files::moved();
         if let Some(client) = link::client(origin) {
-            if let Ok(reply) = client.lock().unwrap().call(request) {
-                return reply.map_err(fail);
+            if let Ok(replies) = client.lock().unwrap().call(wanted) {
+                return Ok(replies);
             }
         }
         if Instant::now() >= deadline {
@@ -62,24 +79,28 @@ fn formatetc(format: u16, index: i32, tymed: TYMED) -> FORMATETC {
     FORMATETC { cfFormat: format, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: index, tymed: tymed.0 as u32 }
 }
 
+/// Whole small files that arrived before Explorer asked for them, by index.
+type Ahead = Arc<Mutex<BTreeMap<u32, Vec<u8>>>>;
+
 #[implement(IDataObject, IDataObjectAsyncCapability)]
 pub struct RemoteFiles {
     origin: String,
     drag: u64,
     entries: Mutex<Option<Arc<Vec<Entry>>>>,
+    ahead: Ahead,
     /// True while the drop target copies in the background.
     busy: Arc<AtomicBool>,
 }
 
 impl RemoteFiles {
     pub fn new(origin: String, drag: u64, busy: Arc<AtomicBool>) -> Self {
-        RemoteFiles { origin, drag, entries: Mutex::new(None), busy }
+        RemoteFiles { origin, drag, entries: Mutex::new(None), ahead: Ahead::default(), busy }
     }
 
     fn entries(&self) -> Result<Arc<Vec<Entry>>> {
         let mut cached = self.entries.lock().unwrap();
         if cached.is_none() {
-            let data = request(&self.origin, &Request::List { drag: self.drag }, Duration::ZERO)?;
+            let data = request(&self.origin, Request::List { drag: self.drag }, Duration::ZERO)?;
             let list: Vec<Entry> = postcard::from_bytes(&data).map_err(|e| Error::new(E_FAIL, e.to_string()))?;
             if let Some(entry) = list.iter().find(|e| !is_safe(&e.rel)) {
                 log!("peer sent an unsafe path: {:?}", entry.rel);
@@ -139,6 +160,8 @@ impl IDataObject_Impl for RemoteFiles_Impl {
                 drag: self.drag,
                 index: index as u32,
                 size: entry.size,
+                entries: entries.clone(),
+                ahead: self.ahead.clone(),
                 state: Mutex::new((0, 0, Vec::new())),
             }
             .into();
@@ -201,14 +224,18 @@ impl IDataObjectAsyncCapability_Impl for RemoteFiles_Impl {
         Ok(TRUE)
     }
     fn StartOperation(&self, _: Option<&IBindCtx>) -> Result<()> {
-        self.busy.store(true, SeqCst);
+        if !self.busy.swap(true, SeqCst) {
+            COPIES.fetch_add(1, SeqCst);
+        }
         Ok(())
     }
     fn InOperation(&self) -> Result<BOOL> {
         Ok(self.busy.load(SeqCst).into())
     }
     fn EndOperation(&self, _: HRESULT, _: Option<&IBindCtx>, _: u32) -> Result<()> {
-        self.busy.store(false, SeqCst);
+        if self.busy.swap(false, SeqCst) {
+            COPIES.fetch_sub(1, SeqCst);
+        }
         Ok(())
     }
 }
@@ -219,8 +246,40 @@ struct RemoteStream {
     drag: u64,
     index: u32,
     size: u64,
+    entries: Arc<Vec<Entry>>,
+    ahead: Ahead,
     /// Read position, offset of the buffered chunk, buffered chunk.
     state: Mutex<(u64, u64, Vec<u8>)>,
+}
+
+impl RemoteStream {
+    /// Gets part of this file. For a small one, the small files after it come along, since waiting
+    /// for the network once per file takes longer than their contents do.
+    fn fetch(&self, offset: u64, len: u32) -> Result<Vec<u8>> {
+        let read = |index: u32, offset: u64, len: u32| Request::Read { drag: self.drag, index, offset, len };
+        if len as u64 != self.size {
+            return request(&self.origin, read(self.index, offset, len), PATIENCE);
+        }
+        if let Some(data) = self.ahead.lock().unwrap().remove(&self.index) {
+            return Ok(data);
+        }
+        let mut room = (CHUNK - len) as u64;
+        let mut wanted = vec![(self.index, len)];
+        for (i, entry) in self.entries.iter().enumerate().skip(self.index as usize + 1).filter(|(_, e)| e.size > 0) {
+            if entry.size > room || wanted.len() == AHEAD {
+                break;
+            }
+            room -= entry.size;
+            wanted.push((i as u32, entry.size as u32));
+        }
+        let requests: Vec<Request> = wanted.iter().map(|&(index, len)| read(index, 0, len)).collect();
+        let mut replies = request_all(&self.origin, &requests, PATIENCE)?;
+        let first = replies.remove(0).map_err(fail)?;
+        // What failed is asked for again in its turn, and fails there.
+        let good = wanted[1..].iter().zip(replies).filter_map(|(&(i, len), r)| Some((i, r.ok().filter(|d| d.len() == len as usize)?)));
+        *self.ahead.lock().unwrap() = good.collect();
+        Ok(first)
+    }
 }
 
 impl ISequentialStream_Impl for RemoteStream_Impl {
@@ -232,8 +291,7 @@ impl ISequentialStream_Impl for RemoteStream_Impl {
         while done < wanted as usize && *position < self.size {
             if *position < *start || *position >= *start + buffer.len() as u64 {
                 let len = CHUNK.min((self.size - *position).min(CHUNK as u64) as u32);
-                let wanted = Request::Read { drag: self.drag, index: self.index, offset: *position, len };
-                match request(&self.origin, &wanted, PATIENCE) {
+                match self.fetch(*position, len) {
                     // A short reply means the source shrank: fail instead of writing a truncated copy.
                     Ok(data) if data.len() == len as usize => (*start, *buffer) = (*position, data),
                     Ok(_) => {
@@ -480,7 +538,7 @@ fn fetch_image(origin: &str, id: u64, size: u64) -> Result<Vec<u8>> {
     }
     let mut data = Vec::new();
     while (data.len() as u64) < size {
-        let chunk = request(origin, &Request::Image { id, offset: data.len() as u64 }, Duration::ZERO)?;
+        let chunk = request(origin, Request::Image { id, offset: data.len() as u64 }, Duration::ZERO)?;
         if chunk.is_empty() {
             return Err(Error::new(E_FAIL, "image arrived incomplete"));
         }
@@ -580,7 +638,6 @@ impl IDropTarget_Impl for Catcher_Impl {
 mod tests {
     use super::*;
     use crate::net::{self, Client};
-    use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
     use windows::core::{Interface, HSTRING};
@@ -594,6 +651,87 @@ mod tests {
         let control = client.tx.stream().unwrap();
         link::tests::install("PEER", Client::new(client, control));
         std::thread::spawn(move || net::serve(server.unwrap().0, handler));
+    }
+
+    /// Passes bytes on `ms` later, as a network does, without limiting how much is under way.
+    fn distant(to: std::net::SocketAddr, ms: u64) -> std::net::SocketAddr {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let near = listener.accept().unwrap().0;
+            let far = std::net::TcpStream::connect(to).unwrap();
+            for (mut from, mut to) in [(near.try_clone().unwrap(), far.try_clone().unwrap()), (far, near)] {
+                to.set_nodelay(true).unwrap();
+                let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+                std::thread::spawn(move || {
+                    let mut buffer = vec![0; 1 << 16];
+                    while let Ok(n @ 1..) = from.read(&mut buffer) {
+                        let _ = tx.send((Instant::now() + Duration::from_millis(ms), buffer[..n].to_vec()));
+                    }
+                });
+                std::thread::spawn(move || {
+                    for (due, data) in rx {
+                        // A sleep would take up to 16 ms, whatever was asked for.
+                        while Instant::now() < due {
+                            std::thread::yield_now();
+                        }
+                        if to.write_all(&data).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        address
+    }
+
+    /// Like `connect_to`, with a network that takes `ms` each way.
+    fn connect_far(ms: u64, handler: impl FnMut(Request) -> std::io::Result<Vec<u8>> + Send + 'static) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = distant(listener.local_addr().unwrap(), ms);
+        std::thread::spawn(move || net::serve(net::accept(listener.accept().unwrap().0, &[3; 32], "PEER").unwrap().0, handler));
+        let stream = std::net::TcpStream::connect(address).unwrap();
+        let client = net::connect(stream, &[3; 32], "ME", 7, net::Role::ConnectorRequests).unwrap().0;
+        let control = client.tx.stream().unwrap();
+        link::tests::install("PEER", Client::new(client, control));
+    }
+
+    fn drop_on(to: &Path, paths: Vec<PathBuf>, done: impl Fn() -> bool) -> Duration {
+        let busy = Arc::new(AtomicBool::new(false));
+        let data: IDataObject = RemoteFiles::new("PEER".into(), files::offer(paths), busy.clone()).into();
+        let folder: IDropTarget = bind(to, &BHID_SFUIObject);
+        let (at, mut effect, started) = (POINTL::default(), DROPEFFECT_COPY, Instant::now());
+        unsafe {
+            folder.DragEnter(&data, MK_LBUTTON, at, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_COPY);
+            folder.Drop(&data, MODIFIERKEYS_FLAGS(0), at, &mut effect).unwrap();
+            pump(Duration::from_secs(40), || busy.load(SeqCst) || !done());
+        }
+        assert!(!busy.load(SeqCst), "copy did not finish");
+        started.elapsed()
+    }
+
+    /// How long Explorer takes for many small files. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn time_many_small_files() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { OleInitialize(None).unwrap() };
+        for ms in [2, 5] {
+            let base = std::env::temp_dir().join(format!("glide-many-{:x}", crate::random_u64()));
+            let (from, to) = (base.join("from").join("many"), base.join("to"));
+            fs::create_dir_all(&from).unwrap();
+            fs::create_dir_all(&to).unwrap();
+            for i in 0..200 {
+                fs::write(from.join(format!("{i}.txt")), vec![i as u8; 2000]).unwrap();
+            }
+            connect_far(ms, files::handler());
+            let count = || fs::read_dir(to.join("many")).map_or(0, |d| d.count());
+            let took = drop_on(&to, vec![from], || count() == 200);
+            println!("200 files, {ms} ms each way: {took:.1?}");
+            fs::remove_dir_all(&base).unwrap();
+        }
     }
 
     fn bind<T: Interface>(path: &Path, handler: &windows::core::GUID) -> T {
@@ -714,6 +852,42 @@ mod tests {
             ReleaseStgMedium(&mut medium);
         }
         fs::remove_file(&path).unwrap();
+    }
+
+    /// Small files after the first one come along with it, and only good ones are kept.
+    #[test]
+    fn small_files_arrive_ahead() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let folder = std::env::temp_dir().join(format!("glide-ahead-{:x}", crate::random_u64()));
+        fs::create_dir_all(&folder).unwrap();
+        let paths: Vec<PathBuf> = (0..5).map(|i| folder.join(format!("{i}"))).collect();
+        for (i, path) in paths.iter().enumerate() {
+            // The third is empty and the last one too large to come along.
+            fs::write(path, vec![i as u8; [10, 20, 0, 30, CHUNK as usize][i]]).unwrap();
+        }
+        connect_to(files::handler());
+        let object = RemoteFiles::new("PEER".into(), files::offer(paths.clone()), Arc::default());
+        let ahead = object.ahead.clone();
+        let object: IDataObject = object.into();
+        let read = |index: i32, size: usize| unsafe {
+            let mut medium = object.GetData(&formatetc(format(CFSTR_FILECONTENTS), index, TYMED_ISTREAM)).unwrap();
+            let mut data = vec![9u8; size];
+            let result = (*medium.u.pstm).as_ref().unwrap().Read(data.as_mut_ptr().cast(), size as u32, None);
+            ReleaseStgMedium(&mut medium);
+            (result == S_OK).then_some(data)
+        };
+        let kept = || ahead.lock().unwrap().keys().copied().collect::<Vec<u32>>();
+        assert_eq!(read(0, 10), Some(vec![0; 10]));
+        assert_eq!(kept(), [1, 3]);
+        assert_eq!((read(1, 20), read(3, 30)), (Some(vec![1; 20]), Some(vec![3; 30])));
+        assert!(kept().is_empty());
+        assert_eq!(read(4, CHUNK as usize), Some(vec![4; CHUNK as usize]));
+        // One that was edited since fails in its own turn, not the one before it.
+        fs::write(&paths[1], "edited since it was listed").unwrap();
+        assert_eq!(read(0, 10), Some(vec![0; 10]));
+        assert_eq!(kept(), [3]);
+        assert_eq!(read(1, 20), None);
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

@@ -169,18 +169,22 @@ pub fn install() -> io::Result<()> {
 /// The administrator part of an update. The file may come from anywhere, so it is checked here,
 /// and what was checked is what gets written.
 pub fn apply_update(path: &Path) -> io::Result<()> {
-    let (data, signature) = (std::fs::read(path)?, std::fs::read(path.with_extension("sig"))?);
-    update::verify_newer(&data, &signature).map_err(io::Error::other)?;
-    let target = std::env::current_exe()?;
-    let folder = target.parent().ok_or_else(|| io::Error::other("no folder"))?;
-    clean(folder);
-    replace(&target, &data)?;
-    std::fs::write(folder.join(update::SIGNATURE_FILE), signature)?;
+    put_in_place(&std::fs::read(path)?, &std::fs::read(path.with_extension("sig"))?)?;
     if installed() {
         show_new_icon();
         service::restart()?;
     }
     Ok(())
+}
+
+/// Replaces this program file by a newer signed one.
+pub fn put_in_place(data: &[u8], signature: &[u8]) -> io::Result<()> {
+    update::verify_newer(data, signature).map_err(io::Error::other)?;
+    let target = std::env::current_exe()?;
+    let folder = target.parent().ok_or_else(|| io::Error::other("no folder"))?;
+    clean(folder);
+    replace(&target, data)?;
+    std::fs::write(folder.join(update::SIGNATURE_FILE), signature)
 }
 
 /// The administrator part of removing. Settings stay in the user's profile.

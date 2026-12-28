@@ -147,7 +147,7 @@ fn load_key() -> io::Result<()> {
     }
 }
 
-fn key() -> Key {
+pub fn key() -> Key {
     *KEY.read().unwrap()
 }
 

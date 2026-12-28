@@ -8,6 +8,7 @@ use std::io;
 use std::os::windows::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub const CHUNK: u32 = 1 << 20;
 /// FILEDESCRIPTORW stores the relative path in a 260-character buffer.
@@ -33,6 +34,17 @@ static OFFERS: Mutex<BTreeMap<u64, Offer>> = Mutex::new(BTreeMap::new());
 
 /// Only the newest image is kept, since a newer one replaces it on the clipboard anyway.
 static IMAGE: Mutex<(u64, Vec<u8>)> = Mutex::new((0, Vec::new()));
+
+/// When file contents last came or went.
+static MOVED: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub fn moved() {
+    *MOVED.lock().unwrap() = Some(Instant::now());
+}
+
+pub fn moved_within(time: Duration) -> bool {
+    MOVED.lock().unwrap().is_some_and(|t| t.elapsed() < time)
+}
 
 pub fn offer_image(data: Vec<u8>) -> u64 {
     let id = crate::random_u64();
@@ -88,47 +100,50 @@ fn walk(path: &Path, rel: String, out: &mut Vec<(Entry, PathBuf)>) -> io::Result
 /// Answers requests from the peer. Only files the user dragged or copied are reachable.
 pub fn handler() -> impl FnMut(Request) -> io::Result<Vec<u8>> {
     let mut open: Option<((u64, u32), File)> = None;
-    move |request| match request {
-        Request::List { drag } => {
-            let roots = OFFERS.lock().unwrap().get(&drag).map(|o| o.roots.clone());
-            let mut found = Vec::new();
-            for root in roots.ok_or_else(|| err("unknown drag".into()))? {
-                let name = root.file_name().and_then(|n| n.to_str());
-                let name = name.ok_or_else(|| err(format!("{}: cannot be dragged", root.display())))?.to_string();
-                walk(&root, name, &mut found)?;
-            }
-            let entries: Vec<&Entry> = found.iter().map(|(entry, _)| entry).collect();
-            let reply = postcard::to_stdvec(&entries).map_err(|e| err(e.to_string()));
-            if let Some(offer) = OFFERS.lock().unwrap().get_mut(&drag) {
-                offer.files = found;
-            }
-            reply
-        }
-        Request::Image { id, offset } => image(id, offset as usize, CHUNK as usize),
-        Request::Read { drag, index, offset, len } => {
-            let id = (drag, index);
-            if open.as_ref().map(|o| o.0) != Some(id) {
-                let path = OFFERS.lock().unwrap().get(&drag).and_then(|o| o.files.get(index as usize).cloned());
-                let (entry, path) = path.ok_or_else(|| err("file was not offered".into()))?;
-                let file = File::open(&path).map_err(|e| err(format!("{}: {e}", path.display())))?;
-                // The peer sized its copy from the list, so a file edited since would arrive cut short.
-                let meta = file.metadata()?;
-                if (meta.len(), meta.last_write_time()) != (entry.size, entry.mtime) {
-                    return Err(err(format!("{}: changed since it was listed, copy it again", path.display())));
+    move |request| {
+        moved();
+        match request {
+            Request::List { drag } => {
+                let roots = OFFERS.lock().unwrap().get(&drag).map(|o| o.roots.clone());
+                let mut found = Vec::new();
+                for root in roots.ok_or_else(|| err("unknown drag".into()))? {
+                    let name = root.file_name().and_then(|n| n.to_str());
+                    let name = name.ok_or_else(|| err(format!("{}: cannot be dragged", root.display())))?.to_string();
+                    walk(&root, name, &mut found)?;
                 }
-                open = Some((id, file));
-            }
-            let file = &open.as_ref().unwrap().1;
-            let mut data = vec![0u8; len.min(CHUNK) as usize];
-            let mut filled = 0;
-            while filled < data.len() {
-                match file.seek_read(&mut data[filled..], offset + filled as u64)? {
-                    0 => break,
-                    n => filled += n,
+                let entries: Vec<&Entry> = found.iter().map(|(entry, _)| entry).collect();
+                let reply = postcard::to_stdvec(&entries).map_err(|e| err(e.to_string()));
+                if let Some(offer) = OFFERS.lock().unwrap().get_mut(&drag) {
+                    offer.files = found;
                 }
+                reply
             }
-            data.truncate(filled);
-            Ok(data)
+            Request::Image { id, offset } => image(id, offset as usize, CHUNK as usize),
+            Request::Read { drag, index, offset, len } => {
+                let id = (drag, index);
+                if open.as_ref().map(|o| o.0) != Some(id) {
+                    let path = OFFERS.lock().unwrap().get(&drag).and_then(|o| o.files.get(index as usize).cloned());
+                    let (entry, path) = path.ok_or_else(|| err("file was not offered".into()))?;
+                    let file = File::open(&path).map_err(|e| err(format!("{}: {e}", path.display())))?;
+                    // The peer sized its copy from the list, so a file edited since would arrive cut short.
+                    let meta = file.metadata()?;
+                    if (meta.len(), meta.last_write_time()) != (entry.size, entry.mtime) {
+                        return Err(err(format!("{}: changed since it was listed, copy it again", path.display())));
+                    }
+                    open = Some((id, file));
+                }
+                let file = &open.as_ref().unwrap().1;
+                let mut data = vec![0u8; len.min(CHUNK) as usize];
+                let mut filled = 0;
+                while filled < data.len() {
+                    match file.seek_read(&mut data[filled..], offset + filled as u64)? {
+                        0 => break,
+                        n => filled += n,
+                    }
+                }
+                data.truncate(filled);
+                Ok(data)
+            }
         }
     }
 }
