@@ -84,6 +84,8 @@ impl Edge {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Act {
     Warp(Point),
+    /// Follow another PC's movement, evenly.
+    Glide(Point),
     Button(usize, bool),
     Wheel(i32, bool),
     Key { vk: u8, scan: u16, extended: bool, down: bool },
@@ -778,7 +780,7 @@ impl Core {
             }
         }
         self.pos = h.clamp(to);
-        h.act(Act::Warp(self.pos));
+        h.act(Act::Glide(self.pos));
     }
 
     /// Takes up normal control of `peer` where a protected screen, or its login, left off.
@@ -932,7 +934,7 @@ mod tests {
         fn send(&mut self, peer: &str, msg: Msg) { self.out.push((peer.into(), msg)); }
         fn act(&mut self, act: Act) {
             match &act {
-                Act::Warp(p) => self.cursor = *p,
+                Act::Warp(p) | Act::Glide(p) => self.cursor = *p,
                 Act::Park => self.cursor = (500, 500),
                 Act::Button(b, true) => self.down.push(*b),
                 Act::Button(b, false) => self.down.retain(|d| d != b),

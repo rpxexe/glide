@@ -6,13 +6,15 @@
 
 use crate::core::{Act, Area, Core, Host, KeyEvent, Mouse, Point, Reach};
 use crate::dnd::{self, Catcher};
+use crate::motion::{self, Motion};
 use crate::net::{Edge, Msg, Payload, Power};
 use crate::settings::{self, Settings};
 use crate::{guard, link, log, together, wheel};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{w, Result, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
@@ -30,6 +32,7 @@ const TAG: usize = 0x474C_4944;
 const APP_ACTS: u32 = WM_APP;
 const APP_LIFT: u32 = WM_APP + 1;
 const APP_QUIT: u32 = WM_APP + 2;
+const APP_GLIDE: u32 = WM_APP + 3;
 const CATCH_TIMER: usize = 1;
 const SLOW_TIMER: usize = 2;
 const FRONT_TIMER: usize = 3;
@@ -109,11 +112,54 @@ impl Host for Win {
     }
 }
 
+// ---- following another PC's movements ----
+
+thread_local! {
+    /// A frame is under way.
+    static TICKING: Cell<bool> = const { Cell::new(false) };
+    /// Lives on the window's thread, like the hooks, so nothing can move the cursor in between.
+    static MOTION: RefCell<Motion> = RefCell::default();
+}
+
+/// Moves the cursor. Not while `MOTION` is borrowed: injecting calls our own hook.
+fn go(to: Option<Point>) {
+    if let Some(at) = to {
+        warp(at);
+    }
+}
+
+/// Has `APP_GLIDE` sent after a frame if the cursor is still on its way. A window timer would be too
+/// coarse for even movement.
+fn keep_gliding() {
+    static CLOCK: OnceLock<Sender<()>> = OnceLock::new();
+    if !MOTION.with_borrow(Motion::moving) || TICKING.replace(true) {
+        return;
+    }
+    let clock = CLOCK.get_or_init(|| {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for () in rx {
+                std::thread::sleep(motion::FRAME);
+                post(APP_GLIDE);
+            }
+        });
+        tx
+    });
+    let _ = clock.send(());
+}
+
 fn run_acts(window: HWND) {
     loop {
         let Some(act) = ACTS.lock().unwrap().pop_front() else { return };
+        if !matches!(act, Act::Glide(_) | Act::ActiveChanged) {
+            go(MOTION.with_borrow_mut(Motion::land));
+        }
         match act {
             Act::Warp(at) => warp(at),
+            Act::Glide(at) => {
+                go(MOTION.with_borrow_mut(|m| m.aim(Instant::now(), cursor(), at)));
+                keep_gliding();
+            }
             Act::Button(button, down) => {
                 wheel::flush();
                 send_button(button, down);
@@ -513,7 +559,11 @@ pub fn send_key(vk: u8, scan: u16, extended: bool, down: bool) {
 fn on_mouse(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
     let high = (info.mouseData >> 16) as u16;
     let event = match msg {
-        WM_MOUSEMOVE => Mouse::Move((info.pt.x, info.pt.y)),
+        WM_MOUSEMOVE => {
+            // This PC's own mouse takes over from here.
+            MOTION.with_borrow_mut(Motion::stop);
+            Mouse::Move((info.pt.x, info.pt.y))
+        }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => Mouse::Wheel(high as i16 as i32, msg == WM_MOUSEHWHEEL),
         WM_LBUTTONDOWN => Mouse::Button(0, true),
         WM_LBUTTONUP => Mouse::Button(0, false),
@@ -591,6 +641,11 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             with(|core, h| core.mouse(h, Mouse::Wheel(delta, msg == WM_MOUSEHWHEEL)));
         }
         APP_ACTS => run_acts(window),
+        APP_GLIDE => {
+            TICKING.set(false);
+            go(MOTION.with_borrow_mut(|m| m.step(Instant::now())));
+            keep_gliding();
+        }
         APP_LIFT => with(|core, h| core.drag_lifted(h)),
         APP_QUIT => PostQuitMessage(0),
         WM_TIMER if wp.0 == CATCH_TIMER => {

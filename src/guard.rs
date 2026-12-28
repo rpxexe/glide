@@ -11,6 +11,7 @@
 
 use crate::core::{Area, Point, EDGES};
 use crate::net::{self, bad, Edge, Key, Msg, Role};
+use crate::motion::{self, Motion};
 use crate::{input, install, link, log, settings};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -370,6 +371,7 @@ struct Agent<H: Hands> {
     hands: H,
     pos: Point,
     last_move: Option<Instant>,
+    motion: Motion,
     buttons: [bool; 5],
     keys: [Option<(u16, bool)>; 256],
 }
@@ -387,7 +389,7 @@ trait Hands {
 
 impl<H: Hands> Agent<H> {
     fn new(hands: H) -> Self {
-        Agent { hands, pos: (0, 0), last_move: None, buttons: [false; 5], keys: [None; 256] }
+        Agent { hands, pos: (0, 0), last_move: None, motion: Motion::default(), buttons: [false; 5], keys: [None; 256] }
     }
 
     fn release(&mut self) {
@@ -409,7 +411,19 @@ impl<H: Hands> Agent<H> {
         self.hands.warp(self.pos);
     }
 
+    /// Called every frame while the cursor is on its way.
+    fn glide(&mut self) {
+        if let Some(at) = self.motion.step(Instant::now()) {
+            self.hands.warp(at);
+        }
+    }
+
     fn handle(&mut self, event: Event) {
+        if !matches!(event, Event::Move { .. }) {
+            if let Some(at) = self.motion.land() {
+                self.hands.warp(at);
+            }
+        }
         match event {
             Event::Enter { edge, frac } => {
                 let r = self.hands.desktop();
@@ -427,7 +441,12 @@ impl<H: Hands> Agent<H> {
                         self.hands.report(Report::Out { edge, frac: edge.frac(r, to) });
                     }
                 }
-                self.go(to);
+                self.pos = self.hands.clamp(to);
+                let now = Instant::now();
+                self.last_move = Some(now);
+                if let Some(at) = self.motion.aim(now, self.hands.cursor(), self.pos) {
+                    self.hands.warp(at);
+                }
             }
             Event::Button { button, down } => {
                 let button = button as usize;
@@ -591,7 +610,8 @@ pub fn agent() {
     let mut desktop = (HDESK::default(), String::new());
     let (mut told, mut checked) = (None, None::<Instant>);
     loop {
-        let event = rx.recv_timeout(Duration::from_millis(50));
+        let event = rx.recv_timeout(if agent.motion.moving() { motion::FRAME } else { Duration::from_millis(50) });
+        agent.glide();
         if checked.is_none_or(|t| t.elapsed() >= Duration::from_millis(50)) {
             checked = Some(Instant::now());
             unsafe { follow_desktop(&mut desktop) };

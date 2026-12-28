@@ -12,6 +12,7 @@ mod input;
 mod install;
 mod link;
 mod log;
+mod motion;
 mod net;
 mod service;
 mod settings;

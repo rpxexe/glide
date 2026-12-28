@@ -123,6 +123,7 @@ holds the public half.
 | `src/files.rs` | Offering and serving files and images |
 | `src/link.rs` | Discovery, pairing, and a session with each PC |
 | `src/net.rs` | Encryption and messages |
+| `src/motion.rs` | Even cursor movement on uneven Wi-Fi |
 | `src/wheel.rs` | Even scrolling |
 | `src/guard.rs`, `src/service.rs` | Sign-in and administrator screens |
 | `src/install.rs`, `src/update.rs`, `src/signing.rs` | Installer and signed updates |
